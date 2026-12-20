@@ -108,11 +108,14 @@ func TestRefreshSupabaseUpdatesFlowBearer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RefreshSupabase() error = %v", err)
 	}
-	if !flowSaveCalled {
-		t.Fatalf("expected SaveGoogle to be called")
+	if flowSaveCalled {
+		t.Fatalf("expected SaveGoogle NOT to be called during Supabase refresh")
 	}
-	if updated.RefreshToken != "new-refresh" || updated.FlowBearer != "flow-bearer" || updated.AT != "supabase-access" || updated.AccessToken != "flow-bearer" {
+	if updated.RefreshToken != "new-refresh" || updated.FlowBearer != "supabase-access" || updated.AT != "supabase-access" || updated.AccessToken != "supabase-access" {
 		t.Fatalf("unexpected token fields: %+v", updated)
+	}
+	if updated.ProviderRefreshToken != "" {
+		t.Fatalf("expected provider_refresh_token stripped by default, got %q", updated.ProviderRefreshToken)
 	}
 	if updated.Email != "user@example.test" || updated.Name != "Test User" {
 		t.Fatalf("unexpected user fields: %+v", updated)
@@ -174,14 +177,14 @@ func TestRefreshSupabaseKeepsStoredProviderTokenWhenRefreshOmitsIt(t *testing.T)
 	if err != nil {
 		t.Fatalf("RefreshSupabase() error = %v", err)
 	}
-	if saveGoogleBody["access_token"] != "stored-google-access" || saveGoogleBody["refresh_token"] != "stored-google-refresh" {
-		t.Fatalf("SaveGoogle body did not use stored provider credentials: %+v", saveGoogleBody)
+	if len(saveGoogleBody) != 0 {
+		t.Fatalf("expected SaveGoogle NOT to be called during Supabase refresh, got %+v", saveGoogleBody)
 	}
 	if updated.RefreshToken != "new-refresh" ||
 		updated.ProviderToken != "stored-google-access" ||
-		updated.ProviderRefreshToken != "stored-google-refresh" ||
-		updated.FlowBearer != "flow-bearer" {
-		t.Fatalf("stored provider credentials were not preserved: %+v", updated)
+		updated.ProviderRefreshToken != "" ||
+		updated.FlowBearer != "supabase-access" {
+		t.Fatalf("unexpected refreshed account state: %+v", updated)
 	}
 }
 
@@ -474,14 +477,14 @@ func TestBuildConversationRequestUsesStandardFlowMusicShape(t *testing.T) {
 	if req.ModelName != "producer:standard" || req.Mode != "standard" {
 		t.Fatalf("unexpected model/mode: %+v", req)
 	}
-	if len(req.Parts) != 1 || !strings.Contains(req.Parts[0].Content, "warm city pop music") || req.Parts[0].PartKind != "user-prompt" {
+	if len(req.Parts) != 1 || req.Parts[0].Content != "write a warm city pop song" || req.Parts[0].PartKind != "user-prompt" {
 		t.Fatalf("unexpected parts: %+v", req.Parts)
 	}
 	if strings.Contains(req.Parts[0].Content, "audio__create_song") {
 		t.Fatalf("conversation prompt should not expose tool internals, got %q", req.Parts[0].Content)
 	}
-	if !strings.HasPrefix(req.Parts[0].Content, "直接生成") {
-		t.Fatalf("conversation prompt should be a direct generation request, got %q", req.Parts[0].Content)
+	if req.ClientContext.ClarifyingQuestions {
+		t.Fatalf("clarifying_questions should be false, got %v", req.ClientContext.ClarifyingQuestions)
 	}
 	if req.ClientContext.GhostwriterVersion != "standard" || req.ClientContext.LyricsIDMap == nil || req.ClientContext.SongQueue == nil {
 		t.Fatalf("unexpected client context: %+v", req.ClientContext)
@@ -492,15 +495,11 @@ func TestBuildConversationRequestUsesStandardFlowMusicShape(t *testing.T) {
 }
 
 func TestBuildConversationRequestCompactsDistractingPrompt(t *testing.T) {
-	req := BuildConversationRequest("一首可爱猫猫电子流行歌曲，中文，轻快，副歌抓耳；必须直接生成音乐，不要只回复文字。", "lyria-fast")
+	input := "一首可爱猫猫电子流行歌曲，中文，轻快，副歌抓耳；rapid capital beats"
+	req := BuildConversationRequest(input, "lyria-fast")
 	got := req.Parts[0].Content
-	if got != "直接生成可爱猫猫电子流行音乐 中文 轻快 副歌抓耳" {
-		t.Fatalf("compacted prompt = %q", got)
-	}
-	for _, forbidden := range []string{"必须", "不要", "回复文字", "audio__create_song", "dalle", "图片"} {
-		if strings.Contains(got, forbidden) {
-			t.Fatalf("compacted prompt leaked %q: %q", forbidden, got)
-		}
+	if got != input {
+		t.Fatalf("prompt should pass through verbatim without corruption, got %q, want %q", got, input)
 	}
 }
 
@@ -520,15 +519,11 @@ func TestBuildConversationRequestPreservesExplicitLyrics(t *testing.T) {
 }
 
 func TestBuildConversationRequestForcesImagePromptToMusic(t *testing.T) {
-	req := BuildConversationRequest("A vibrant, high-energy anime-style album cover for an Electropop song titled Miao Miao Pop", "lyria")
+	input := "A vibrant, high-energy anime-style Electropop song titled Miao Miao Pop"
+	req := BuildConversationRequest(input, "lyria")
 	got := req.Parts[0].Content
-	if !strings.HasPrefix(got, "直接生成") || !strings.Contains(got, "Electropop music") {
-		t.Fatalf("unexpected music prompt: %q", got)
-	}
-	for _, forbidden := range []string{"album cover", "image", "picture", "poster", "dalle", "text2im"} {
-		if strings.Contains(strings.ToLower(got), forbidden) {
-			t.Fatalf("image prompt leaked %q: %q", forbidden, got)
-		}
+	if got != input {
+		t.Fatalf("prompt should be preserved verbatim without Chinese prefixing, got %q, want %q", got, input)
 	}
 }
 
@@ -881,14 +876,14 @@ func TestAcquireRefreshesMissingBearerFromRefreshToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Acquire() error = %v", err)
 	}
-	if account.ID != id || account.FlowBearer != "fresh-flow-bearer" || account.RefreshToken != "fresh-refresh-token" {
+	if account.ID != id || account.FlowBearer != "supabase-access" || account.RefreshToken != "fresh-refresh-token" {
 		t.Fatalf("Acquire() did not refresh missing bearer: %+v", account)
 	}
 	stored, err := db.GetAccount(context.Background(), id)
 	if err != nil {
 		t.Fatalf("GetAccount() error = %v", err)
 	}
-	if stored.FlowBearer != "fresh-flow-bearer" || stored.AT != "fresh-flow-bearer" {
+	if stored.FlowBearer != "supabase-access" || stored.AT != "supabase-access" {
 		t.Fatalf("refreshed bearer was not persisted: %+v", stored)
 	}
 }
@@ -922,8 +917,8 @@ func TestAcquireRefreshesMissingBearerFromProviderToken(t *testing.T) {
 		DatabaseDriver:       "sqlite",
 		DatabaseURL:          filepath.Join(dir, "flowmusic2api.db"),
 		FlowMusicBaseURL:     flowServer.URL,
-		UpstreamTimeout:      time.Second,
-		GenerationTimeout:    time.Second,
+		UpstreamTimeout:      5 * time.Second,
+		GenerationTimeout:    5 * time.Second,
 		TokenRefreshLead:     time.Minute,
 		TokenRefreshInterval: time.Hour,
 		DefaultAdminUser:     "admin",
@@ -1017,20 +1012,21 @@ func TestAcquireRefreshesMissingBearerFromProviderRefreshToken(t *testing.T) {
 
 	dir := t.TempDir()
 	cfg := config.Config{
-		DataDir:                 dir,
-		DatabaseDriver:          "sqlite",
-		DatabaseURL:             filepath.Join(dir, "flowmusic2api.db"),
-		FlowMusicBaseURL:        flowServer.URL,
-		GoogleOAuthTokenURL:     oauthServer.URL + "/token",
-		GoogleOAuthClientID:     "google-client-id",
-		GoogleOAuthClientSecret: "google-client-secret",
-		UpstreamTimeout:         time.Second,
-		GenerationTimeout:       time.Second,
-		TokenRefreshLead:        time.Minute,
-		TokenRefreshInterval:    time.Hour,
-		DefaultAdminUser:        "admin",
-		DefaultAdminPassword:    "admin",
-		DefaultAPIKey:           "test-api-key",
+		DataDir:                     dir,
+		DatabaseDriver:              "sqlite",
+		DatabaseURL:                 filepath.Join(dir, "flowmusic2api.db"),
+		FlowMusicBaseURL:            flowServer.URL,
+		GoogleOAuthTokenURL:         oauthServer.URL + "/token",
+		GoogleOAuthClientID:         "google-client-id",
+		GoogleOAuthClientSecret:     "google-client-secret",
+		PersistProviderRefreshToken: true,
+		UpstreamTimeout:             time.Second,
+		GenerationTimeout:           time.Second,
+		TokenRefreshLead:            time.Minute,
+		TokenRefreshInterval:        time.Hour,
+		DefaultAdminUser:            "admin",
+		DefaultAdminPassword:        "admin",
+		DefaultAPIKey:               "test-api-key",
 	}
 	db, err := store.New(context.Background(), cfg)
 	if err != nil {
@@ -1264,26 +1260,24 @@ func TestAcquireUsesProviderRefreshReturnedBySupabaseWhenProviderTokenMissing(t 
 	if err != nil {
 		t.Fatalf("Acquire() error = %v", err)
 	}
-	if !supabaseCalled || !oauthCalled || !saveGoogleCalled {
-		t.Fatalf("Acquire() did not use full refresh chain: supabase=%v oauth=%v saveGoogle=%v", supabaseCalled, oauthCalled, saveGoogleCalled)
+	if !supabaseCalled || oauthCalled || saveGoogleCalled {
+		t.Fatalf("Acquire() should commit Supabase JWT directly without OAuth/SaveGoogle: supabase=%v oauth=%v saveGoogle=%v", supabaseCalled, oauthCalled, saveGoogleCalled)
 	}
 	if account.ID != id ||
 		account.RefreshToken != "fresh-refresh-token" ||
-		account.ProviderToken != "fresh-google-access" ||
-		account.ProviderRefreshToken != "google-refresh" ||
-		account.FlowBearer != "fresh-flow-bearer" {
-		t.Fatalf("Acquire() did not preserve and refresh chained credentials: %+v", account)
+		account.ProviderRefreshToken != "" ||
+		account.FlowBearer != "supabase-access" {
+		t.Fatalf("Acquire() did not persist Supabase refresh cleanly: %+v", account)
 	}
 	stored, err := db.GetAccount(context.Background(), id)
 	if err != nil {
 		t.Fatalf("GetAccount() error = %v", err)
 	}
 	if stored.RefreshToken != "fresh-refresh-token" ||
-		stored.ProviderToken != "fresh-google-access" ||
-		stored.ProviderRefreshToken != "google-refresh" ||
-		stored.FlowBearer != "fresh-flow-bearer" ||
-		stored.LastRefreshResult != "provider_refresh_token_google_refresh_and_flow_bearer_success" {
-		t.Fatalf("full refresh chain was not persisted: %+v", stored)
+		stored.ProviderRefreshToken != "" ||
+		stored.FlowBearer != "supabase-access" ||
+		stored.LastRefreshResult != "supabase_jwt_refresh_success" {
+		t.Fatalf("Supabase refresh was not persisted: %+v", stored)
 	}
 }
 
@@ -1468,13 +1462,13 @@ func TestRefreshCreditsRefreshesMissingBearerBeforeBilling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RefreshCredits() error = %v", err)
 	}
-	if !saveGoogleCalled {
-		t.Fatalf("RefreshCredits() should refresh missing bearer before billing")
+	if saveGoogleCalled {
+		t.Fatalf("RefreshCredits() should not call SaveGoogle when Supabase refresh returns JWT")
 	}
 	if creditsAuth != "Bearer supabase-access" || subscriptionAuth != "Bearer supabase-access" {
 		t.Fatalf("billing requests used wrong Authorization: credits=%q subscription=%q", creditsAuth, subscriptionAuth)
 	}
-	if account.FlowBearer != "fresh-flow-bearer" || account.RefreshToken != "fresh-refresh-token" {
+	if account.FlowBearer != "supabase-access" || account.RefreshToken != "fresh-refresh-token" {
 		t.Fatalf("refreshed token fields were not persisted: %+v", account)
 	}
 	if account.Credits != 42 || account.TokensRemaining != 7.5 || account.SubscriptionTier != "PAYGATE_TIER_ONE" {
@@ -1694,7 +1688,7 @@ func TestAcquireUsesPersistedRefreshLead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Acquire() error = %v", err)
 	}
-	if account.ID != id || account.FlowBearer != "fresh-flow-bearer" {
+	if account.ID != id || account.FlowBearer != "supabase-access" {
 		t.Fatalf("Acquire() did not use persisted refresh lead: %+v", account)
 	}
 }
@@ -1778,14 +1772,14 @@ func TestAcquireRefreshesBearerProtocolBeforeExpiryWhenRefreshCredentialsExist(t
 	if err != nil {
 		t.Fatalf("Acquire() error = %v", err)
 	}
-	if account.ID != id || account.FlowBearer != "fresh-bearer-mode-flow-bearer" || account.RefreshToken != "fresh-bearer-mode-refresh-token" {
+	if account.ID != id || account.FlowBearer != "supabase-access" || account.RefreshToken != "fresh-bearer-mode-refresh-token" {
 		t.Fatalf("bearer protocol account was not refreshed before expiry: %+v", account)
 	}
 	stored, err := db.GetAccount(ctx, id)
 	if err != nil {
 		t.Fatalf("GetAccount() error = %v", err)
 	}
-	if stored.FlowBearer != "fresh-bearer-mode-flow-bearer" || stored.LastRefreshAt == nil {
+	if stored.FlowBearer != "supabase-access" || stored.LastRefreshAt == nil {
 		t.Fatalf("refreshed bearer protocol account was not persisted: %+v", stored)
 	}
 }
@@ -1985,7 +1979,7 @@ func TestAcquireRefreshesUnknownExpiryBearerWhenIntervalDue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Acquire() error = %v", err)
 	}
-	if account.ID != id || account.FlowBearer != "fresh-flow-bearer" || account.RefreshToken != "fresh-refresh-token" {
+	if account.ID != id || account.FlowBearer != "supabase-access" || account.RefreshToken != "fresh-refresh-token" {
 		t.Fatalf("Acquire() did not refresh stale unknown-expiry bearer: %+v", account)
 	}
 }
@@ -2219,6 +2213,7 @@ func TestRunRefreshOnceRefreshesDueAccountsAndSkipsOthers(t *testing.T) {
 		refreshedTokens = append(refreshedTokens, refreshToken)
 		refreshedTokensMu.Unlock()
 		writeTestJSON(t, w, map[string]any{
+			"access_token":           "supabase-access-" + refreshToken,
 			"refresh_token":          "new-" + refreshToken,
 			"provider_token":         "provider-" + refreshToken,
 			"provider_refresh_token": "provider-refresh-" + refreshToken,
@@ -2321,7 +2316,7 @@ func TestRunRefreshOnceRefreshesDueAccountsAndSkipsOthers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAccount(due) error = %v", err)
 	}
-	if due.FlowBearer != "flow-bearer-provider-due-refresh" || due.RefreshToken != "new-due-refresh" || due.LastRefreshAt == nil {
+	if due.FlowBearer != "supabase-access-due-refresh" || due.RefreshToken != "new-due-refresh" || due.LastRefreshAt == nil {
 		t.Fatalf("due account was not refreshed correctly: %+v", due)
 	}
 	notDue, err := db.GetAccount(ctx, notDueID)
@@ -2527,8 +2522,8 @@ func TestGenerateRetriesNextAccountOnStartAuthFailure(t *testing.T) {
 		DatabaseDriver:       "sqlite",
 		DatabaseURL:          filepath.Join(dir, "flowmusic2api.db"),
 		FlowMusicBaseURL:     flowServer.URL,
-		UpstreamTimeout:      time.Second,
-		GenerationTimeout:    time.Second,
+		UpstreamTimeout:      5 * time.Second,
+		GenerationTimeout:    5 * time.Second,
 		TokenRefreshLead:     time.Minute,
 		TokenRefreshInterval: time.Hour,
 		DefaultAdminUser:     "admin",
@@ -2742,11 +2737,20 @@ func TestGenerateRetriesNextAccountOnPostStartAuthFailure(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetAccount(bad) error = %v", err)
 			}
-			if badAccount.ErrorCount != 1 || badAccount.ConsecutiveErrorCount != 1 {
-				t.Fatalf("bad account auth failure should be recorded: %+v", badAccount)
-			}
-			if badAccount.UseCount != 1 || badAccount.LastUsedAt == nil {
-				t.Fatalf("bad account auth failure should touch usage: %+v", badAccount)
+			if tc.failPath == "poll" {
+				if badAccount.ErrorCount != 0 || badAccount.ConsecutiveErrorCount != 0 || !badAccount.IsActive {
+					t.Fatalf("HTTP 403 should cool down without error penalty/ban: %+v", badAccount)
+				}
+				if _, cooling := accounts.CooldownUntil(badID); !cooling {
+					t.Fatalf("HTTP 403 should place account in short cooldown")
+				}
+			} else {
+				if badAccount.ErrorCount != 1 || badAccount.ConsecutiveErrorCount != 1 {
+					t.Fatalf("bad account 401 failure should be recorded: %+v", badAccount)
+				}
+				if badAccount.UseCount != 1 || badAccount.LastUsedAt == nil {
+					t.Fatalf("bad account auth failure should touch usage: %+v", badAccount)
+				}
 			}
 			goodAccount, err := db.GetAccount(ctx, goodID)
 			if err != nil {
@@ -2800,8 +2804,8 @@ func TestGenerateFailsFastWhenStreamOnlyChats(t *testing.T) {
 		DatabaseDriver:       "sqlite",
 		DatabaseURL:          filepath.Join(dir, "flowmusic2api.db"),
 		FlowMusicBaseURL:     flowServer.URL,
-		UpstreamTimeout:      time.Second,
-		GenerationTimeout:    time.Second,
+		UpstreamTimeout:      5 * time.Second,
+		GenerationTimeout:    5 * time.Second,
 		TokenRefreshLead:     time.Minute,
 		TokenRefreshInterval: time.Hour,
 		DefaultAdminUser:     "admin",
@@ -2838,8 +2842,8 @@ func TestGenerateFailsFastWhenStreamOnlyChats(t *testing.T) {
 	if polledStatus {
 		t.Fatalf("Generate() must not poll job_id or conversation_id when no operation_id was returned")
 	}
-	if sawPrompt != "直接生成猫猫音乐" {
-		t.Fatalf("conversation prompt = %q, want direct generation prompt", sawPrompt)
+	if sawPrompt != "猫猫音乐" {
+		t.Fatalf("conversation prompt = %q, want verbatim prompt", sawPrompt)
 	}
 }
 
@@ -2883,8 +2887,8 @@ func TestGenerateReturnsMultipleClips(t *testing.T) {
 		DatabaseDriver:       "sqlite",
 		DatabaseURL:          filepath.Join(dir, "flowmusic2api.db"),
 		FlowMusicBaseURL:     flowServer.URL,
-		UpstreamTimeout:      time.Second,
-		GenerationTimeout:    time.Second,
+		UpstreamTimeout:      5 * time.Second,
+		GenerationTimeout:    5 * time.Second,
 		TokenRefreshLead:     time.Minute,
 		TokenRefreshInterval: time.Hour,
 		DefaultAdminUser:     "admin",
@@ -2978,8 +2982,8 @@ func TestGenerateSoftFailsOptionalWavCache404(t *testing.T) {
 		DatabaseDriver:       "sqlite",
 		DatabaseURL:          filepath.Join(dir, "flowmusic2api.db"),
 		FlowMusicBaseURL:     flowServer.URL,
-		UpstreamTimeout:      time.Second,
-		GenerationTimeout:    time.Second,
+		UpstreamTimeout:      5 * time.Second,
+		GenerationTimeout:    5 * time.Second,
 		TokenRefreshLead:     time.Minute,
 		TokenRefreshInterval: time.Hour,
 		DefaultAdminUser:     "admin",
@@ -3072,8 +3076,8 @@ func TestGenerateFailsWhenFlowMusicReturnsNoAudioClips(t *testing.T) {
 		DatabaseDriver:       "sqlite",
 		DatabaseURL:          filepath.Join(dir, "flowmusic2api.db"),
 		FlowMusicBaseURL:     flowServer.URL,
-		UpstreamTimeout:      time.Second,
-		GenerationTimeout:    time.Second,
+		UpstreamTimeout:      5 * time.Second,
+		GenerationTimeout:    5 * time.Second,
 		TokenRefreshLead:     time.Minute,
 		TokenRefreshInterval: time.Hour,
 		DefaultAdminUser:     "admin",

@@ -2,9 +2,9 @@ package store
 
 const sqliteSchema = `
 PRAGMA journal_mode = WAL;
-PRAGMA busy_timeout = 5000;
+PRAGMA busy_timeout = 10000;
 PRAGMA synchronous = NORMAL;
-PRAGMA cache_size = -8000;
+PRAGMA cache_size = -32000;
 PRAGMA temp_store = MEMORY;
 PRAGMA foreign_keys = ON;
 
@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     last_refresh_result TEXT NOT NULL DEFAULT '',
     last_used_at TIMESTAMP NULL,
     credits INTEGER NOT NULL DEFAULT 0,
+    credits_updated_at TIMESTAMP NULL,
     tokens_remaining REAL NOT NULL DEFAULT 0,
     subscription_tier TEXT NOT NULL DEFAULT '',
     use_count INTEGER NOT NULL DEFAULT 0,
@@ -148,10 +149,17 @@ CREATE TABLE IF NOT EXISTS guest_usage (
     UNIQUE(client_ip, date)
 );
 
+CREATE TABLE IF NOT EXISTS clip_owners (
+    clip_id TEXT PRIMARY KEY,
+    account_id INTEGER NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE INDEX IF NOT EXISTS idx_accounts_active_used ON accounts(is_active, last_used_at, id);
 CREATE INDEX IF NOT EXISTS idx_request_logs_created ON request_logs(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_request_logs_status_updated ON request_logs(status_code, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_guest_usage_date ON guest_usage(date);
+CREATE INDEX IF NOT EXISTS idx_clip_owners_account ON clip_owners(account_id);
 `
 
 const postgresSchema = `
@@ -249,6 +257,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     last_refresh_result TEXT NOT NULL DEFAULT '',
     last_used_at TIMESTAMPTZ NULL,
     credits INTEGER NOT NULL DEFAULT 0,
+    credits_updated_at TIMESTAMPTZ NULL,
     tokens_remaining DOUBLE PRECISION NOT NULL DEFAULT 0,
     subscription_tier TEXT NOT NULL DEFAULT '',
     use_count INTEGER NOT NULL DEFAULT 0,
@@ -295,8 +304,15 @@ CREATE TABLE IF NOT EXISTS guest_usage (
     UNIQUE(client_ip, date)
 );
 
+CREATE TABLE IF NOT EXISTS clip_owners (
+    clip_id TEXT PRIMARY KEY,
+    account_id BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE INDEX IF NOT EXISTS idx_accounts_active_used ON accounts(is_active, last_used_at, id);
 CREATE INDEX IF NOT EXISTS idx_request_logs_created ON request_logs(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_request_logs_status_updated ON request_logs(status_code, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_guest_usage_date ON guest_usage(date);
+CREATE INDEX IF NOT EXISTS idx_clip_owners_account ON clip_owners(account_id);
 `

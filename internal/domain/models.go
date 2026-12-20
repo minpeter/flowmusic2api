@@ -25,6 +25,9 @@ type GenerationModel struct {
 	SelectedModel      string
 	GhostwriterVersion string
 	Aliases            []string
+	// Direct models skip the Producer chat and dispatch verbatim (whitespace-collapsed)
+	// through /producer/tool-call (Lyria 4 two-step plan->generate, or audio__create_song).
+	Direct bool
 }
 
 var generationModels = []GenerationModel{
@@ -87,6 +90,39 @@ var generationModels = []GenerationModel{
 		SelectedModel:      "Lyria 3 Pro",
 		GhostwriterVersion: "pro",
 		Aliases:            []string{"lyria-3-pro-fast"},
+	},
+	{
+		ID:                 "lyria-4-direct",
+		Name:               "Lyria 4 Direct",
+		Description:        "Lyria 4, prompt sent verbatim as user_intent to lyria__write_song_plan then lyria__generate_song",
+		FlowMusicModelName: "producer:standard",
+		FlowMusicMode:      "standard",
+		SelectedModel:      "Lyria 4",
+		GhostwriterVersion: "standard",
+		Aliases:            []string{"lyria4-direct"},
+		Direct:             true,
+	},
+	{
+		ID:                 "lyria-direct",
+		Name:               "Lyria 3.5 Direct",
+		Description:        "Lyria 3.5, prompt sent verbatim to audio__create_song (no Producer rewrite)",
+		FlowMusicModelName: "producer:standard",
+		FlowMusicMode:      "standard",
+		SelectedModel:      "Lyria 3.5",
+		GhostwriterVersion: "standard",
+		Aliases:            []string{"lyria-3.5-direct"},
+		Direct:             true,
+	},
+	{
+		ID:                 "lyria-pro-direct",
+		Name:               "Lyria 3 Pro Direct",
+		Description:        "Lyria 3 Pro, prompt sent verbatim to audio__create_song (no Producer rewrite)",
+		FlowMusicModelName: "producer:standard",
+		FlowMusicMode:      "standard",
+		SelectedModel:      "Lyria 3 Pro",
+		GhostwriterVersion: "pro",
+		Aliases:            []string{"lyria-3-pro-direct"},
+		Direct:             true,
 	},
 }
 
@@ -260,6 +296,7 @@ type Account struct {
 	LastRefreshResult     string     `json:"last_st_refresh_result"`
 	LastUsedAt            *time.Time `json:"last_used_at,omitempty"`
 	Credits               int        `json:"credits"`
+	CreditsUpdatedAt      *time.Time `json:"credits_updated_at,omitempty"`
 	TokensRemaining       float64    `json:"tokens_remaining"`
 	SubscriptionTier      string     `json:"user_paygate_tier"`
 	UseCount              int        `json:"use_count"`

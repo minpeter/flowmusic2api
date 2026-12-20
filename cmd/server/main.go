@@ -21,10 +21,13 @@ func main() {
 	defer stop()
 
 	cfg := config.Load()
-	if err := os.MkdirAll(cfg.CacheDir, 0o755); err != nil {
+	if err := cfg.ValidateSecurity(); err != nil {
+		log.Fatalf("安全配置校验失败: %v", err)
+	}
+	if err := os.MkdirAll(cfg.CacheDir, 0o750); err != nil {
 		log.Fatalf("初始化缓存目录失败: %v", err)
 	}
-	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		log.Fatalf("初始化数据目录失败: %v", err)
 	}
 
@@ -47,6 +50,20 @@ func main() {
 	accountService := service.NewAccountService(cfg, db, flowClient)
 	if !cfg.DisableWorkers {
 		accountService.Start(ctx)
+		go func() {
+			ticker := time.NewTicker(6 * time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if err := db.DeleteOldLogs(ctx, time.Now().Add(-72*time.Hour)); err != nil {
+						log.Printf("定期清理旧请求日志失败: %v", err)
+					}
+				}
+			}
+		}()
 	}
 	httpClient := service.NewHTTPClient(cfg, cfg.DefaultProxyURL)
 	cacheService := storage.NewCache(cfg, db, httpClient)
@@ -57,8 +74,9 @@ func main() {
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr(),
 		Handler:           server.Handler(),
-		ReadTimeout:       30 * time.Second,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       0,
+		ReadHeaderTimeout: 30 * time.Second,
+		WriteTimeout:      0,
 		IdleTimeout:       120 * time.Second,
 	}
 

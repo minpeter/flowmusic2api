@@ -15,7 +15,7 @@ const accountColumns = `a.id, a.email, a.name, a.remark, a.is_active, a.protocol
 a.refresh_token, a.access_token, a.provider_token, a.provider_refresh_token, a.flow_bearer,
 a.cookies, a.login_account, a.login_password, a.proxy_url, a.auto_refresh_enabled,
 a.refresh_interval_minutes, a.expires_at, a.at_expires, a.last_refresh_at, a.last_refresh_result,
-a.last_used_at, a.credits, a.tokens_remaining, a.subscription_tier, a.use_count,
+a.last_used_at, a.credits, a.credits_updated_at, a.tokens_remaining, a.subscription_tier, a.use_count,
 a.music_count, a.today_music_count, a.image_count, a.video_count, a.error_count,
 a.today_error_count, a.consecutive_error_count, a.created_at, a.updated_at,
 a.image_enabled, a.video_enabled, a.upscale_enabled, a.image_concurrency, a.video_concurrency`
@@ -26,6 +26,7 @@ var allowedAccountUpdateFields = map[string]struct{}{
 	"flow_bearer": {}, "cookies": {}, "login_account": {}, "login_password": {}, "proxy_url": {},
 	"auto_refresh_enabled": {}, "refresh_interval_minutes": {}, "expires_at": {}, "at_expires": {},
 	"last_refresh_at": {}, "last_refresh_result": {}, "last_used_at": {}, "credits": {},
+	"credits_updated_at": {},
 	"tokens_remaining": {}, "subscription_tier": {}, "use_count": {}, "music_count": {},
 	"today_music_count": {}, "image_count": {}, "video_count": {}, "error_count": {},
 	"today_error_count": {}, "consecutive_error_count": {}, "today_date": {},
@@ -100,6 +101,19 @@ func (s *Store) GetAccountByEmail(ctx context.Context, email string) (*domain.Ac
 		return nil, ErrNotFound
 	}
 	row := s.reader().QueryRowContext(ctx, s.bind(`SELECT `+accountColumns+` FROM accounts a WHERE a.email = ?`), email)
+	account, err := scanAccount(row)
+	if err != nil {
+		return nil, translateErr(err)
+	}
+	return account, nil
+}
+
+func (s *Store) GetAccountByRefreshToken(ctx context.Context, refreshToken string) (*domain.Account, error) {
+	refreshToken = strings.TrimSpace(refreshToken)
+	if refreshToken == "" {
+		return nil, ErrNotFound
+	}
+	row := s.reader().QueryRowContext(ctx, s.bind(`SELECT `+accountColumns+` FROM accounts a WHERE a.refresh_token = ? LIMIT 1`), refreshToken)
 	account, err := scanAccount(row)
 	if err != nil {
 		return nil, translateErr(err)
@@ -273,6 +287,46 @@ func (s *Store) UpdateAccountFields(ctx context.Context, id int64, updates map[s
 	return err
 }
 
+// UpdateAccountFieldsWithRefreshTokenCAS atomically updates account fields only
+// if the persisted refresh_token still matches expectedRefreshToken. This prevents
+// concurrent workers or processes from overwriting a newer rotated refresh token.
+func (s *Store) UpdateAccountFieldsWithRefreshTokenCAS(ctx context.Context, id int64, expectedRefreshToken string, updates map[string]any) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(updates))
+	for key := range updates {
+		if _, ok := allowedAccountUpdateFields[key]; ok {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys)+1)
+	args := make([]any, 0, len(keys)+2)
+	for _, key := range keys {
+		parts = append(parts, key+" = ?")
+		args = append(args, updates[key])
+	}
+	parts = append(parts, "updated_at = CURRENT_TIMESTAMP")
+	args = append(args, id, expectedRefreshToken)
+	res, err := s.db.ExecContext(ctx, s.bind(`UPDATE accounts SET `+strings.Join(parts, ", ")+` WHERE id = ? AND refresh_token = ?`), args...)
+	s.activeAccCache.Store(nil)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		if _, getErr := s.GetAccount(ctx, id); getErr != nil {
+			return getErr
+		}
+		return ErrRefreshTokenConflict
+	}
+	return nil
+}
+
 func (s *Store) DeleteAccount(ctx context.Context, id int64) error {
 	_, err := s.db.ExecContext(ctx, s.bind(`DELETE FROM accounts WHERE id = ?`), id)
 	s.activeAccCache.Store(nil)
@@ -368,12 +422,12 @@ type scanner interface{ Scan(dest ...any) error }
 
 func scanAccount(row scanner) (*domain.Account, error) {
 	var a domain.Account
-	var expires, atExpires, lastRefresh, lastUsed, created, updated nullableTime
+	var expires, atExpires, lastRefresh, lastUsed, creditsUpdated, created, updated nullableTime
 	if err := row.Scan(&a.ID, &a.Email, &a.Name, &a.Remark, &a.IsActive, &a.ProtocolMode,
 		&a.RefreshToken, &a.AccessToken, &a.ProviderToken, &a.ProviderRefreshToken, &a.FlowBearer,
 		&a.Cookies, &a.LoginAccount, &a.LoginPassword, &a.ProxyURL, &a.AutoRefreshEnabled,
 		&a.RefreshIntervalMins, &expires, &atExpires, &lastRefresh, &a.LastRefreshResult,
-		&lastUsed, &a.Credits, &a.TokensRemaining, &a.SubscriptionTier, &a.UseCount,
+		&lastUsed, &a.Credits, &creditsUpdated, &a.TokensRemaining, &a.SubscriptionTier, &a.UseCount,
 		&a.MusicCount, &a.TodayMusicCount, &a.ImageCount, &a.VideoCount, &a.ErrorCount,
 		&a.TodayErrorCount, &a.ConsecutiveErrorCount, &created, &updated, &a.ImageEnabled,
 		&a.VideoEnabled, &a.UpscaleEnabled, &a.ImageConcurrency, &a.VideoConcurrency); err != nil {
@@ -383,6 +437,7 @@ func scanAccount(row scanner) (*domain.Account, error) {
 	a.ATExpires = atExpires.Ptr()
 	a.LastRefreshAt = lastRefresh.Ptr()
 	a.LastUsedAt = lastUsed.Ptr()
+	a.CreditsUpdatedAt = creditsUpdated.Ptr()
 	a.CreatedAt = created.Ptr()
 	a.UpdatedAt = updated.Ptr()
 	a.ST = a.RefreshToken

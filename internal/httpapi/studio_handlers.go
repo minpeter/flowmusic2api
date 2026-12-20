@@ -5,15 +5,27 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	svc "flowmusic2api/internal/service"
 
 	"github.com/go-chi/chi/v5"
 )
+
+var validClipIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+func validateClipID(clipID string) error {
+	if !validClipIDPattern.MatchString(strings.TrimSpace(clipID)) {
+		return fmt.Errorf("invalid clip_id format")
+	}
+	return nil
+}
 
 func (s *Server) handleStudioGenerate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -98,21 +110,60 @@ func (s *Server) streamStudioOperation(r *http.Request, w http.ResponseWriter, r
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
+	var mu sync.Mutex
 	bw := bufio.NewWriter(w)
 	flusher, _ := w.(http.Flusher)
-	send := func(event string, payload any) {
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			return
-		}
-		_, _ = bw.WriteString("event: " + event + "\ndata: ")
-		_, _ = bw.Write(raw)
-		_, _ = bw.WriteString("\n\n")
+	flushLocked := func() {
 		_ = bw.Flush()
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
+	writePing := func() {
+		mu.Lock()
+		_, _ = bw.WriteString(": ping\n\n")
+		flushLocked()
+		mu.Unlock()
+	}
+	send := func(event string, payload any) {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		_, _ = bw.WriteString("event: " + event + "\ndata: ")
+		_, _ = bw.Write(raw)
+		_, _ = bw.WriteString("\n\n")
+		flushLocked()
+		mu.Unlock()
+	}
+
+	interval := sseKeepaliveInterval
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	keepaliveDone := make(chan struct{})
+	keepaliveStopped := make(chan struct{})
+	go func() {
+		defer close(keepaliveStopped)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-keepaliveDone:
+				return
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				writePing()
+			}
+		}
+	}()
+	stopKeepalive := func() {
+		close(keepaliveDone)
+		<-keepaliveStopped
+	}
+
 	out, err := run(func(p svc.GenerationProgress) {
 		send("progress", map[string]any{
 			"stage":    p.Stage,
@@ -120,13 +171,13 @@ func (s *Server) streamStudioOperation(r *http.Request, w http.ResponseWriter, r
 			"progress": p.Progress,
 		})
 	})
+	stopKeepalive()
 	if err != nil {
 		send("error", map[string]any{"error": err.Error()})
+		mu.Lock()
 		_, _ = bw.WriteString("data: [DONE]\n\n")
-		_ = bw.Flush()
-		if flusher != nil {
-			flusher.Flush()
-		}
+		flushLocked()
+		mu.Unlock()
 		return
 	}
 	send("result", map[string]any{
@@ -136,11 +187,10 @@ func (s *Server) streamStudioOperation(r *http.Request, w http.ResponseWriter, r
 		"flowmusic": out,
 		"markdown":  renderGenerationMarkdown(out),
 	})
+	mu.Lock()
 	_, _ = bw.WriteString("data: [DONE]\n\n")
-	_ = bw.Flush()
-	if flusher != nil {
-		flusher.Flush()
-	}
+	flushLocked()
+	mu.Unlock()
 }
 
 func (s *Server) handleStudioSplitStems(w http.ResponseWriter, r *http.Request) {
@@ -176,9 +226,19 @@ func (s *Server) handleStudioSplitStems(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleStudioDownloadAudio(w http.ResponseWriter, r *http.Request) {
 	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
 	if format == "" {
 		format = "mp3"
+	}
+	switch format {
+	case "mp3", "wav", "m4a":
+	default:
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("unsupported audio format %q (allowed: mp3, wav, m4a)", format))
+		return
 	}
 	resp, cleanup, err := s.studio.DownloadClipAudio(r.Context(), clipID, format)
 	if err != nil {
@@ -201,7 +261,9 @@ func (s *Server) handleStudioDownloadAudio(w http.ResponseWriter, r *http.Reques
 	if cl := resp.Header.Get("Content-Length"); cl != "" {
 		w.Header().Set("Content-Length", cl)
 	}
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.%s"`, clipID, format))
+	if disp := mime.FormatMediaType("attachment", map[string]string{"filename": clipID + "." + format}); disp != "" {
+		w.Header().Set("Content-Disposition", disp)
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, resp.Body)
 }
@@ -224,10 +286,16 @@ func (s *Server) handleStudioBatchDownload(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleStudioUploadAudio(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, svc.UploadAudioLimitBytes+(2<<20))
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("multipart form required: %w", err))
 		return
 	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("file field is required: %w", err))

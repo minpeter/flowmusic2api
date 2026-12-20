@@ -7,6 +7,7 @@
 .playwright-mcp/
 
 # Build artifacts
+bin/
 flowmusic2api
 flowmusic2api.exe
 flowmusic2api.exe~

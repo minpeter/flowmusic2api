@@ -119,12 +119,24 @@ func NewStudioService(
 }
 
 // withLeasedAccount executes fn against a leased FlowMusic account with automatic
-// 429 cooldown failover and 401/403 fallback across accounts.
+// 401 single-refresh retry, 402 credit failover, 429 cooldown failover, and 403 failover.
 func (s *StudioService) withLeasedAccount(ctx context.Context, leaseTTL time.Duration, fn func(account *domain.Account, release func()) error) error {
+	return s.withPreferredAccount(ctx, "", leaseTTL, true, fn)
+}
+
+func (s *StudioService) withPreferredAccount(ctx context.Context, preferredClipID string, leaseTTL time.Duration, requireCredits bool, fn func(account *domain.Account, release func()) error) error {
+	var preferredAccountID int64
+	if clipID := strings.TrimSpace(preferredClipID); clipID != "" && s.db != nil {
+		if ownerID, ok, err := s.db.GetClipOwner(ctx, clipID); err == nil && ok && ownerID > 0 {
+			preferredAccountID = ownerID
+		}
+	}
 	excluded := map[int64]struct{}{}
+	refreshedOnce := map[int64]bool{}
 	var lastErr error
 	for {
-		account, release, err := s.accounts.AcquireLeaseExcluding(ctx, excluded, leaseTTL)
+		account, release, err := s.accounts.AcquirePreferredLease(ctx, preferredAccountID, excluded, leaseTTL, requireCredits)
+		preferredAccountID = 0
 		if err != nil {
 			if lastErr != nil {
 				return lastErr
@@ -138,13 +150,33 @@ func (s *StudioService) withLeasedAccount(ctx context.Context, leaseTTL time.Dur
 		if err == nil {
 			return nil
 		}
+		if isInsufficientCreditsFailure(err) {
+			s.accounts.MarkAccountOutOfCredits(ctx, account.ID)
+			excluded[account.ID] = struct{}{}
+			lastErr = err
+			continue
+		}
 		if retryAfter, limited := isRateLimitFailure(err); limited {
 			s.accounts.MarkAccountCooldown(account.ID, retryAfter)
 			excluded[account.ID] = struct{}{}
 			lastErr = err
 			continue
 		}
-		if isAuthFailure(err) {
+		if isUnauthorizedFailure(err) {
+			if !refreshedOnce[account.ID] && canRefreshAccount(*account) {
+				refreshedOnce[account.ID] = true
+				refreshed, refreshErr := s.accounts.RefreshAccountForUnauthorized(ctx, account.ID, firstNonEmpty(account.AT, account.FlowBearer))
+				if refreshErr == nil && refreshed != nil && hasCurrentFlowBearer(*refreshed, time.Now().UTC()) {
+					preferredAccountID = account.ID
+					continue
+				}
+			}
+			excluded[account.ID] = struct{}{}
+			lastErr = err
+			continue
+		}
+		if isForbiddenFailure(err) {
+			s.accounts.MarkAccountCooldown(account.ID, 30*time.Second)
 			excluded[account.ID] = struct{}{}
 			lastErr = err
 			continue
@@ -247,7 +279,7 @@ func (s *StudioService) EditMusic(ctx context.Context, req StudioEditRequest, on
 
 func buildDirectUserIntent(req StudioGenerateRequest) string {
 	parts := []string{}
-	if p := strings.TrimSpace(req.Prompt); p != "" {
+	if p := collapsePromptWhitespace(req.Prompt); p != "" {
 		parts = append(parts, p)
 	}
 	if req.BPM > 0 {
@@ -289,8 +321,14 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 
 	var output GenerationOutput
 	var rawClips []ClipResult
-	err := s.withLeasedAccount(ctx, runtime.Timeout, func(account *domain.Account, release func()) error {
+	var accountProxyURL string
+	var preferredClipID string
+	if len(req.ReferenceClipIDs) > 0 {
+		preferredClipID = req.ReferenceClipIDs[0]
+	}
+	err := s.withPreferredAccount(ctx, preferredClipID, runtime.Timeout, true, func(account *domain.Account, release func()) error {
 		output = GenerationOutput{AccountID: account.ID}
+		accountProxyURL = account.ProxyURL
 		var activeConvID string
 		stopIfCanceled := func(err error) {
 			if (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && activeConvID != "" {
@@ -462,6 +500,9 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 		if len(output.ClipIDs) == 0 {
 			return fmt.Errorf("direct tool-call completed without clip_ids")
 		}
+		if s.db != nil {
+			_ = s.db.RecordClipOwners(context.WithoutCancel(ctx), output.ClipIDs, account.ID)
+		}
 		emit("clips_loading", "获取歌曲素材信息...", 70)
 		clips, err := s.client.GetClips(ctx, *account, output.ClipIDs)
 		if err != nil {
@@ -476,7 +517,7 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 	if err != nil {
 		return output, err
 	}
-	builtClips, err := s.generation.buildClipOutputsParallel(ctx, rawClips, runtime.MaxAttempts, emit)
+	builtClips, err := s.generation.buildClipOutputsParallel(ctx, rawClips, accountProxyURL, runtime.MaxAttempts, emit)
 	if err != nil {
 		return output, err
 	}
@@ -504,8 +545,10 @@ func (s *StudioService) generateMonoChat(ctx context.Context, req StudioGenerate
 	emit("started", "Mono 协议音乐生成任务已启动", 0)
 	var output GenerationOutput
 	var rawClips []ClipResult
+	var accountProxyURL string
 	err := s.withLeasedAccount(ctx, runtime.Timeout, func(account *domain.Account, release func()) error {
 		output = GenerationOutput{AccountID: account.ID}
+		accountProxyURL = account.ProxyURL
 		emit("conversation_starting", "提交 Mono 会话请求...", 10)
 		startRes, err := s.client.StartMonoConversation(ctx, *account, "", req.Prompt, req.Model)
 		if err != nil {
@@ -544,6 +587,9 @@ func (s *StudioService) generateMonoChat(ctx context.Context, req StudioGenerate
 		if len(output.ClipIDs) == 0 {
 			return fmt.Errorf("mono conversation returned no clip_ids")
 		}
+		if s.db != nil {
+			_ = s.db.RecordClipOwners(context.WithoutCancel(ctx), output.ClipIDs, account.ID)
+		}
 		emit("clips_loading", "获取歌曲素材信息...", 70)
 		clips, err := s.client.GetClips(ctx, *account, output.ClipIDs)
 		if err != nil {
@@ -557,7 +603,7 @@ func (s *StudioService) generateMonoChat(ctx context.Context, req StudioGenerate
 	if err != nil {
 		return output, err
 	}
-	builtClips, err := s.generation.buildClipOutputsParallel(ctx, rawClips, runtime.MaxAttempts, emit)
+	builtClips, err := s.generation.buildClipOutputsParallel(ctx, rawClips, accountProxyURL, runtime.MaxAttempts, emit)
 	if err != nil {
 		return output, err
 	}
@@ -570,7 +616,7 @@ func (s *StudioService) generateMonoChat(ctx context.Context, req StudioGenerate
 // and caches each stem into local/S3 storage so browsers can play/download directly.
 func (s *StudioService) SplitStems(ctx context.Context, clipID string, includeBase64 bool) ([]StemOutput, error) {
 	var rawStems map[string]string
-	err := s.withLeasedAccount(ctx, 2*time.Minute, func(account *domain.Account, release func()) error {
+	err := s.withPreferredAccount(ctx, clipID, 2*time.Minute, false, func(account *domain.Account, release func()) error {
 		stems, err := s.client.GetClipStems(ctx, *account, clipID)
 		if err != nil {
 			return err
@@ -627,10 +673,18 @@ func (s *StudioService) SplitStems(ctx context.Context, clipID string, includeBa
 // DownloadClipAudio opens a proxied upstream audio download stream.
 // The returned cleanup function MUST be called after copying the body.
 func (s *StudioService) DownloadClipAudio(ctx context.Context, clipID, format string) (*http.Response, func(), error) {
+	var preferredAccountID int64
+	if strings.TrimSpace(clipID) != "" && s.db != nil {
+		if ownerID, ok, err := s.db.GetClipOwner(ctx, clipID); err == nil && ok && ownerID > 0 {
+			preferredAccountID = ownerID
+		}
+	}
 	excluded := map[int64]struct{}{}
+	refreshedOnce := map[int64]bool{}
 	var lastErr error
 	for {
-		account, release, err := s.accounts.AcquireLeaseExcluding(ctx, excluded, 5*time.Minute)
+		account, release, err := s.accounts.AcquirePreferredLease(ctx, preferredAccountID, excluded, 5*time.Minute, false)
+		preferredAccountID = 0
 		if err != nil {
 			if lastErr != nil {
 				return nil, func() {}, lastErr
@@ -649,13 +703,33 @@ func (s *StudioService) DownloadClipAudio(ctx context.Context, clipID, format st
 			return resp, cleanup, nil
 		}
 		release()
+		if isInsufficientCreditsFailure(err) {
+			s.accounts.MarkAccountOutOfCredits(ctx, account.ID)
+			excluded[account.ID] = struct{}{}
+			lastErr = err
+			continue
+		}
 		if retryAfter, limited := isRateLimitFailure(err); limited {
 			s.accounts.MarkAccountCooldown(account.ID, retryAfter)
 			excluded[account.ID] = struct{}{}
 			lastErr = err
 			continue
 		}
-		if isAuthFailure(err) {
+		if isUnauthorizedFailure(err) {
+			if !refreshedOnce[account.ID] && canRefreshAccount(*account) {
+				refreshedOnce[account.ID] = true
+				refreshed, refreshErr := s.accounts.RefreshAccountForUnauthorized(ctx, account.ID, firstNonEmpty(account.AT, account.FlowBearer))
+				if refreshErr == nil && refreshed != nil && hasCurrentFlowBearer(*refreshed, time.Now().UTC()) {
+					preferredAccountID = account.ID
+					continue
+				}
+			}
+			excluded[account.ID] = struct{}{}
+			lastErr = err
+			continue
+		}
+		if isForbiddenFailure(err) {
+			s.accounts.MarkAccountCooldown(account.ID, 30*time.Second)
 			excluded[account.ID] = struct{}{}
 			lastErr = err
 			continue
@@ -666,7 +740,11 @@ func (s *StudioService) DownloadClipAudio(ctx context.Context, clipID, format st
 
 func (s *StudioService) BatchDownloadClips(ctx context.Context, clipIDs []string, format string) (map[string]any, error) {
 	var out map[string]any
-	err := s.withLeasedAccount(ctx, 2*time.Minute, func(account *domain.Account, _ func()) error {
+	var preferredClipID string
+	if len(clipIDs) > 0 {
+		preferredClipID = clipIDs[0]
+	}
+	err := s.withPreferredAccount(ctx, preferredClipID, 2*time.Minute, false, func(account *domain.Account, _ func()) error {
 		var err error
 		out, err = s.client.BatchDownloadClips(ctx, *account, clipIDs, format)
 		return err
@@ -724,6 +802,9 @@ func (s *StudioService) UploadAudioAndConfirm(ctx context.Context, filename, fil
 		confirmed.HasVocals = check.HasVocals
 		confirmed.HasCIDMatch = check.HasCIDMatch
 		confirmed.HasMinorVocals = check.HasMinorVocals
+		if s.db != nil && strings.TrimSpace(confirmed.ClipID) != "" {
+			_ = s.db.RecordClipOwner(context.WithoutCancel(ctx), confirmed.ClipID, account.ID)
+		}
 		out = confirmed
 		return nil
 	})
@@ -732,7 +813,7 @@ func (s *StudioService) UploadAudioAndConfirm(ctx context.Context, filename, fil
 
 func (s *StudioService) RemoveVocals(ctx context.Context, clipID string, opts map[string]any) (map[string]any, error) {
 	var out map[string]any
-	err := s.withLeasedAccount(ctx, 2*time.Minute, func(account *domain.Account, _ func()) error {
+	err := s.withPreferredAccount(ctx, clipID, 2*time.Minute, false, func(account *domain.Account, _ func()) error {
 		var err error
 		out, err = s.client.RemoveVocals(ctx, *account, clipID, opts)
 		return err
@@ -742,7 +823,7 @@ func (s *StudioService) RemoveVocals(ctx context.Context, clipID string, opts ma
 
 func (s *StudioService) GetClipTranscription(ctx context.Context, clipID string) (map[string]any, error) {
 	var out map[string]any
-	err := s.withLeasedAccount(ctx, time.Minute, func(account *domain.Account, _ func()) error {
+	err := s.withPreferredAccount(ctx, clipID, time.Minute, false, func(account *domain.Account, _ func()) error {
 		var err error
 		out, err = s.client.GetClipTranscriptionStatus(ctx, *account, clipID)
 		return err
@@ -752,7 +833,9 @@ func (s *StudioService) GetClipTranscription(ctx context.Context, clipID string)
 
 func (s *StudioService) GenerateCoverImage(ctx context.Context, prompt string) (CoverImageResult, error) {
 	var out CoverImageResult
+	var accountProxyURL string
 	err := s.withLeasedAccount(ctx, 2*time.Minute, func(account *domain.Account, release func()) error {
+		accountProxyURL = account.ProxyURL
 		res, err := s.client.GenerateCoverImage(ctx, *account, prompt, "clip")
 		if err != nil {
 			return err
@@ -765,7 +848,7 @@ func (s *StudioService) GenerateCoverImage(ctx context.Context, prompt string) (
 		return out, err
 	}
 	if out.ImageURL != "" && s.cache != nil {
-		if ref, err := s.cache.CacheURL(ctx, out.ImageURL); err == nil && ref.URL != "" {
+		if ref, err := s.cache.CacheURLWithProxy(ctx, out.ImageURL, accountProxyURL); err == nil && ref.URL != "" {
 			out.ImageURL = ref.URL
 		}
 	}
@@ -774,7 +857,9 @@ func (s *StudioService) GenerateCoverImage(ctx context.Context, prompt string) (
 
 func (s *StudioService) GenerateVideo(ctx context.Context, req StudioVideoRequest) (VideoJobStatus, error) {
 	var out VideoJobStatus
+	var accountProxyURL string
 	err := s.withLeasedAccount(ctx, 5*time.Minute, func(account *domain.Account, release func()) error {
+		accountProxyURL = account.ProxyURL
 		jobID, err := s.client.GenerateVideo(ctx, *account, req.ImageID, req.Prompt)
 		if err != nil {
 			return err
@@ -814,7 +899,7 @@ func (s *StudioService) GenerateVideo(ctx context.Context, req StudioVideoReques
 		return out, err
 	}
 	if out.VideoURL != "" && s.cache != nil {
-		if ref, err := s.cache.CacheURL(ctx, out.VideoURL); err == nil && ref.URL != "" {
+		if ref, err := s.cache.CacheURLWithProxy(ctx, out.VideoURL, accountProxyURL); err == nil && ref.URL != "" {
 			out.VideoURL = ref.URL
 		}
 	}
@@ -823,7 +908,9 @@ func (s *StudioService) GenerateVideo(ctx context.Context, req StudioVideoReques
 
 func (s *StudioService) GenerateClipVideo(ctx context.Context, clipID string, opts map[string]any, wait bool) (VideoJobStatus, error) {
 	var out VideoJobStatus
-	err := s.withLeasedAccount(ctx, 5*time.Minute, func(account *domain.Account, release func()) error {
+	var accountProxyURL string
+	err := s.withPreferredAccount(ctx, clipID, 5*time.Minute, true, func(account *domain.Account, release func()) error {
+		accountProxyURL = account.ProxyURL
 		st, err := s.client.DownloadClipVideo(ctx, *account, clipID, opts)
 		if err != nil {
 			return err
@@ -863,7 +950,7 @@ func (s *StudioService) GenerateClipVideo(ctx context.Context, clipID string, op
 		return out, err
 	}
 	if out.VideoURL != "" && s.cache != nil {
-		if ref, err := s.cache.CacheURL(ctx, out.VideoURL); err == nil && ref.URL != "" {
+		if ref, err := s.cache.CacheURLWithProxy(ctx, out.VideoURL, accountProxyURL); err == nil && ref.URL != "" {
 			out.VideoURL = ref.URL
 		}
 	}
@@ -941,7 +1028,7 @@ func (s *StudioService) ListAccountClips(ctx context.Context, limit, offset int,
 
 func (s *StudioService) GetClipByID(ctx context.Context, clipID string) (*ClipResult, error) {
 	var out *ClipResult
-	err := s.withLeasedAccount(ctx, time.Minute, func(account *domain.Account, _ func()) error {
+	err := s.withPreferredAccount(ctx, clipID, time.Minute, false, func(account *domain.Account, _ func()) error {
 		clips, err := s.client.GetClips(ctx, *account, []string{strings.TrimSpace(clipID)})
 		if err != nil {
 			return err
@@ -960,7 +1047,7 @@ func (s *StudioService) GetClipByID(ctx context.Context, clipID string) (*ClipRe
 // songs__get_lyrics_timestamps.
 func (s *StudioService) GetClipLyricsTimestamps(ctx context.Context, clipID string) (map[string]any, error) {
 	var out map[string]any
-	err := s.withLeasedAccount(ctx, time.Minute, func(account *domain.Account, _ func()) error {
+	err := s.withPreferredAccount(ctx, clipID, time.Minute, false, func(account *domain.Account, _ func()) error {
 		_, jobID, err := s.client.SendToolCall(ctx, *account, "", "songs__get_lyrics_timestamps", map[string]any{
 			"clip_id": strings.TrimSpace(clipID),
 		}, "lyria-4", false)
@@ -982,7 +1069,7 @@ func (s *StudioService) GetClipLyricsTimestamps(ctx context.Context, clipID stri
 
 func (s *StudioService) GetAccountSettings(ctx context.Context) (UserSafetySettings, error) {
 	var out UserSafetySettings
-	err := s.withLeasedAccount(ctx, 30*time.Second, func(account *domain.Account, _ func()) error {
+	err := s.withPreferredAccount(ctx, "", 30*time.Second, false, func(account *domain.Account, _ func()) error {
 		var err error
 		out, err = s.client.GetUserSafetySettings(ctx, *account)
 		return err
@@ -992,7 +1079,7 @@ func (s *StudioService) GetAccountSettings(ctx context.Context) (UserSafetySetti
 
 func (s *StudioService) UpdateAccountSettings(ctx context.Context, settings UserSafetySettings) (UserSafetySettings, error) {
 	var out UserSafetySettings
-	err := s.withLeasedAccount(ctx, 30*time.Second, func(account *domain.Account, _ func()) error {
+	err := s.withPreferredAccount(ctx, "", 30*time.Second, false, func(account *domain.Account, _ func()) error {
 		var err error
 		out, err = s.client.UpdateUserSafetySettings(ctx, *account, settings)
 		return err
@@ -1002,6 +1089,11 @@ func (s *StudioService) UpdateAccountSettings(ctx context.Context, settings User
 
 func (s *StudioService) RefreshAccountSubscription(ctx context.Context, accountID int64) (map[string]any, error) {
 	account, err := s.db.GetAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	s.accounts.applyDefaultProxy(ctx, account)
+	account, err = s.accounts.ensureFreshBearerForManualRequest(ctx, account)
 	if err != nil {
 		return nil, err
 	}
@@ -1015,6 +1107,11 @@ func (s *StudioService) RefreshAccountSubscription(ctx context.Context, accountI
 
 func (s *StudioService) GetAccountBillingSummary(ctx context.Context, accountID int64) (map[string]any, error) {
 	account, err := s.db.GetAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	s.accounts.applyDefaultProxy(ctx, account)
+	account, err = s.accounts.ensureFreshBearerForManualRequest(ctx, account)
 	if err != nil {
 		return nil, err
 	}

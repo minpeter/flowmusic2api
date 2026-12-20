@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"net"
 	"net/url"
 	"os"
@@ -72,9 +73,16 @@ type Config struct {
 	InitialRefreshMins      int
 	TokenRefreshLead        time.Duration
 	TokenRefreshInterval    time.Duration
-	StoragePresignDuration  time.Duration
-	GuestDailyLimit         int
-	GuestGlobalDailyLimit   int
+	StoragePresignDuration      time.Duration
+	GuestDailyLimit             int
+	GuestGlobalDailyLimit       int
+	StrictProxy                 bool
+	StrictSecurity              bool
+	EnableVideo                 bool
+	EnableAccountSettingsAPI    bool
+	EnableRealtimeWS            bool
+	EnableGuest                 bool
+	PersistProviderRefreshToken bool
 }
 
 func Load() Config {
@@ -159,10 +167,39 @@ func Load() Config {
 		InitialRefreshMins:      getenvInt("FLOWMUSIC_INITIAL_REFRESH_INTERVAL_MINUTES", 60),
 		TokenRefreshLead:        time.Duration(getenvInt("FLOWMUSIC_TOKEN_REFRESH_LEAD_SECONDS", 600)) * time.Second,
 		TokenRefreshInterval:    time.Duration(getenvInt("FLOWMUSIC_TOKEN_REFRESH_INTERVAL_SECONDS", 60)) * time.Second,
-		StoragePresignDuration:  time.Duration(getenvInt("FLOWMUSIC_STORAGE_PRESIGN_SECONDS", 604800)) * time.Second,
-		GuestDailyLimit:         getenvInt("FLOWMUSIC_GUEST_DAILY_LIMIT", 3),
-		GuestGlobalDailyLimit:   getenvInt("FLOWMUSIC_GUEST_GLOBAL_DAILY_LIMIT", 0),
+		StoragePresignDuration:      time.Duration(getenvInt("FLOWMUSIC_STORAGE_PRESIGN_SECONDS", 604800)) * time.Second,
+		GuestDailyLimit:             getenvInt("FLOWMUSIC_GUEST_DAILY_LIMIT", 3),
+		GuestGlobalDailyLimit:       getenvInt("FLOWMUSIC_GUEST_GLOBAL_DAILY_LIMIT", 0),
+		StrictProxy:                 getenvBool("FLOWMUSIC_STRICT_PROXY", true),
+		StrictSecurity:              getenvBool("FLOWMUSIC_STRICT_SECURITY", false),
+		EnableVideo:                 getenvBool("FLOWMUSIC_ENABLE_VIDEO", false),
+		EnableAccountSettingsAPI:    getenvBool("FLOWMUSIC_ENABLE_ACCOUNT_SETTINGS_API", false),
+		EnableRealtimeWS:            getenvBool("FLOWMUSIC_ENABLE_REALTIME_WS", false),
+		EnableGuest:                 getenvBool("FLOWMUSIC_ENABLE_GUEST", false),
+		PersistProviderRefreshToken: getenvBool("FLOWMUSIC_PERSIST_PROVIDER_REFRESH_TOKEN", false),
 	}
+}
+
+// ValidateSecurity checks startup credentials when StrictSecurity is enabled.
+func (c Config) ValidateSecurity() error {
+	if !c.StrictSecurity {
+		return nil
+	}
+	user := strings.TrimSpace(c.DefaultAdminUser)
+	pass := strings.TrimSpace(c.DefaultAdminPassword)
+	apiKey := strings.TrimSpace(c.DefaultAPIKey)
+	jwtSecret := strings.TrimSpace(c.AdminJWTSecret)
+
+	if pass == "" || strings.EqualFold(pass, "admin") || strings.EqualFold(pass, "change-me") || (strings.EqualFold(user, "admin") && pass == "admin") || len(pass) < 8 {
+		return fmt.Errorf("FLOWMUSIC_STRICT_SECURITY=true: refuse weak or default FLOWMUSIC_ADMIN_PASSWORD (must be >= 8 chars and not default)")
+	}
+	if apiKey == "" || apiKey == "fm123456" || strings.EqualFold(apiKey, "change-me") || len(apiKey) < 12 {
+		return fmt.Errorf("FLOWMUSIC_STRICT_SECURITY=true: refuse weak or default FLOWMUSIC_DEFAULT_API_KEY (must be >= 12 chars and not default)")
+	}
+	if jwtSecret == "" || jwtSecret == "flowmusic2api-dev-secret" || strings.EqualFold(jwtSecret, "change-me") || len(jwtSecret) < 16 {
+		return fmt.Errorf("FLOWMUSIC_STRICT_SECURITY=true: refuse weak or default FLOWMUSIC_ADMIN_JWT_SECRET (must be >= 16 chars and not default)")
+	}
+	return nil
 }
 
 func loadDotEnv(root string) {

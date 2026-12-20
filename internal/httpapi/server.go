@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,6 +20,7 @@ import (
 	"flowmusic2api/internal/store"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 )
 
 type Server struct {
@@ -29,6 +32,9 @@ type Server struct {
 	studio              *service.StudioService
 	adminJWTSecretBytes []byte
 	lastStaleFinalizeNS atomic.Int64
+	adminAuthEpoch      atomic.Int64
+	revokedTokensMu     sync.RWMutex
+	revokedTokens       map[string]int64
 	guestMu             sync.Mutex
 	guestBusy           map[string]int
 }
@@ -43,12 +49,37 @@ func New(cfg config.Config, db *store.Store, flow *service.FlowMusicClient, acco
 		generation:          generation,
 		studio:              service.NewStudioService(cfg, db, accounts, flow, cacheRef, generation),
 		adminJWTSecretBytes: []byte(cfg.AdminJWTSecret),
+		revokedTokens:       make(map[string]int64),
 		guestBusy:           make(map[string]int),
+	}
+}
+
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requireFeatureFlag(enabled bool, message string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !enabled {
+				writeOpenAIError(w, http.StatusForbidden, fmt.Errorf("%s", message))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
 	}
 }
 
 func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
+	r.Use(middleware.Recoverer)
+	r.Use(securityHeadersMiddleware)
+
 	r.Get("/", s.handleRoot)
 	r.Get("/login", s.servePage("login.html"))
 	r.Get("/manage", s.servePage("manage.html"))
@@ -58,7 +89,8 @@ func (s *Server) Handler() http.Handler {
 	r.Get("/healthz", s.handleHealth)
 	r.Get("/healthz-v2", s.handleHealth)
 	r.Get("/v1/models", s.handleListModels)
-	r.Handle("/tmp/*", http.StripPrefix("/tmp/", http.FileServer(http.Dir(s.cfg.CacheDir))))
+	r.Get("/tmp/*", s.handleServeTmpFile)
+	r.Head("/tmp/*", s.handleServeTmpFile)
 
 	r.Post("/api/login", s.handleLogin)
 	r.Post("/api/admin/login", s.handleLogin)
@@ -154,20 +186,86 @@ func (s *Server) Handler() http.Handler {
 		pr.Get("/v1/music/clips/{clipID}/lyrics-timestamps", s.handleStudioClipLyricsTimestamps)
 		pr.Post("/v1/images/generations", s.handleStudioGenerateCover)
 		pr.Post("/v1/music/cover", s.handleStudioGenerateCover)
-		pr.Post("/v1/video/generate", s.handleStudioGenerateVideo)
-		pr.Post("/v1/video/clip", s.handleStudioGenerateClipVideo)
-		pr.Get("/v1/video/status/{jobID}", s.handleStudioVideoStatus)
-		pr.Get("/v1/music-video/{videoID}/status", s.handleStudioMusicVideoStatus)
-		pr.Get("/v1/music-video/quota", s.handleStudioSocialVideoQuota)
-		pr.Get("/v1/account/settings", s.handleStudioGetAccountSettings)
-		pr.Patch("/v1/account/settings", s.handleStudioUpdateAccountSettings)
-		pr.Get("/v1/realtime/music", s.handleRealtimeMusicWS)
-		pr.Get("/v1/realtime/voice", s.handleRealtimeVoiceWS)
+		pr.Group(func(vr chi.Router) {
+			vr.Use(s.requireFeatureFlag(s.cfg.EnableVideo, "video generation is disabled (set FLOWMUSIC_ENABLE_VIDEO=true to enable)"))
+			vr.Post("/v1/video/generate", s.handleStudioGenerateVideo)
+			vr.Post("/v1/video/clip", s.handleStudioGenerateClipVideo)
+			vr.Get("/v1/video/status/{jobID}", s.handleStudioVideoStatus)
+			vr.Get("/v1/music-video/{videoID}/status", s.handleStudioMusicVideoStatus)
+			vr.Get("/v1/music-video/quota", s.handleStudioSocialVideoQuota)
+		})
+		pr.Group(func(sr chi.Router) {
+			sr.Use(s.requireFeatureFlag(s.cfg.EnableAccountSettingsAPI, "account settings API is disabled (set FLOWMUSIC_ENABLE_ACCOUNT_SETTINGS_API=true to enable)"))
+			sr.Get("/v1/account/settings", s.handleStudioGetAccountSettings)
+			sr.Patch("/v1/account/settings", s.handleStudioUpdateAccountSettings)
+		})
+		pr.Group(func(wr chi.Router) {
+			wr.Use(s.requireFeatureFlag(s.cfg.EnableRealtimeWS, "realtime websocket proxy is disabled (set FLOWMUSIC_ENABLE_REALTIME_WS=true to enable)"))
+			wr.Get("/v1/realtime/music", s.handleRealtimeMusicWS)
+			wr.Get("/v1/realtime/voice", s.handleRealtimeVoiceWS)
+		})
 	})
 	return r
 }
 
+func (s *Server) handleServeTmpFile(w http.ResponseWriter, r *http.Request) {
+	if !s.hasValidAPIKey(r) && !s.hasValidAdminToken(r) {
+		writeOpenAIError(w, http.StatusUnauthorized, fmt.Errorf("authentication required to access cached media"))
+		return
+	}
+	rawPath := strings.TrimPrefix(r.URL.Path, "/tmp/")
+	cleaned := path.Clean("/" + rawPath)
+	rel := strings.TrimPrefix(cleaned, "/")
+	if rel == "" || rel == "." || strings.Contains(rel, "..") || strings.HasSuffix(r.URL.Path, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	baseDir, err := filepath.Abs(s.cfg.CacheDir)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	fullPath := filepath.Join(baseDir, filepath.FromSlash(rel))
+	if !strings.HasPrefix(fullPath, baseDir+string(os.PathSeparator)) {
+		http.NotFound(w, r)
+		return
+	}
+	info, err := os.Stat(fullPath)
+	if err != nil || info.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	if !strings.HasPrefix(filepath.Base(fullPath), ".flowmusic2api-healthcheck-") {
+		cacheCfg, err := s.db.GetCacheConfig(r.Context())
+		if err != nil || cacheCfg == nil || !cacheCfg.Enabled {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeFile(w, r, fullPath)
+}
+
+func (s *Server) hasValidAdminToken(r *http.Request) bool {
+	token := bearerToken(r)
+	return token != "" && s.verifyAdminToken(token)
+}
+
+func (s *Server) hasValidAPIKey(r *http.Request) bool {
+	cfg, err := s.db.GetAdminConfigSnapshot(r.Context())
+	if err != nil || cfg == nil || strings.TrimSpace(cfg.APIKey) == "" {
+		return false
+	}
+	key := apiKeyFromRequest(r)
+	return len(key) == len(cfg.APIKey) && subtle.ConstantTimeCompare([]byte(key), []byte(cfg.APIKey)) == 1
+}
+
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.EnableGuest {
+		http.Redirect(w, r, "/login", http.StatusFound)
+		return
+	}
 	cfg, err := s.db.GetAdminConfigSnapshot(r.Context())
 	if err != nil || cfg == nil || !cfg.GuestTrialEnabled {
 		http.Redirect(w, r, "/login", http.StatusFound)
@@ -177,6 +275,9 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) guestTrialEnabled(r *http.Request) bool {
+	if !s.cfg.EnableGuest {
+		return false
+	}
 	cfg, err := s.db.GetAdminConfigSnapshot(r.Context())
 	return err == nil && cfg != nil && cfg.GuestTrialEnabled
 }
@@ -245,6 +346,9 @@ func guestClientKey(r *http.Request) string {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if token := bearerToken(r); token != "" {
+		s.revokeAdminToken(token)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
@@ -294,7 +398,7 @@ func (s *Server) adminAuthMiddleware(next http.Handler) http.Handler {
 func (s *Server) apiKeyAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfg, err := s.db.GetAdminConfigSnapshot(r.Context())
-		if err != nil || cfg == nil {
+		if err != nil || cfg == nil || strings.TrimSpace(cfg.APIKey) == "" {
 			writeOpenAIError(w, http.StatusUnauthorized, fmt.Errorf("api key unavailable"))
 			return
 		}
@@ -379,6 +483,9 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 			account.ProtocolMode = "protocol"
 		}
 	}
+	if !s.cfg.PersistProviderRefreshToken {
+		account.ProviderRefreshToken = ""
+	}
 	id, err := s.db.CreateAccount(r.Context(), account)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -403,6 +510,9 @@ func (s *Server) handleUpdateToken(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
+	}
+	if !s.cfg.PersistProviderRefreshToken {
+		account.ProviderRefreshToken = ""
 	}
 	if err := s.db.UpdateAccount(r.Context(), id, account); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -454,6 +564,9 @@ func (s *Server) handleImportTokens(w http.ResponseWriter, r *http.Request) {
 		account.ExplicitFields = account.ClearFields
 		applyClearFields(&account, account.ClearFields)
 		account = autoParseCookieJSON(account)
+		if !s.cfg.PersistProviderRefreshToken {
+			account.ProviderRefreshToken = ""
+		}
 		var existing *domain.Account
 		if account.ProtocolMode == "" || account.ProtocolMode == "session" {
 			if account.Email != "" {
@@ -556,13 +669,26 @@ func (s *Server) handleSTToAT(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	accountReq := domain.Account{RefreshToken: req.ST, ST: req.ST}
+	st := strings.TrimSpace(req.ST)
+	if st == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "st is required"})
+		return
+	}
+	if existing, err := s.db.GetAccountByRefreshToken(r.Context(), st); err == nil && existing != nil && existing.IsActive {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"success":    false,
+			"account_id": existing.ID,
+			"message":    "refresh_token belongs to an active account; use /api/tokens/{id}/refresh-at to rotate and persist safely",
+		})
+		return
+	}
+	accountReq := domain.Account{RefreshToken: st, ST: st}
 	if cfg, err := s.db.GetProxyConfig(r.Context()); err == nil && cfg != nil && cfg.ProxyEnabled {
 		accountReq.ProxyURL = strings.TrimSpace(cfg.ProxyURL)
 	} else {
 		accountReq.ProxyURL = strings.TrimSpace(s.cfg.DefaultProxyURL)
 	}
-	account, err := s.flow.RefreshSupabase(r.Context(), accountReq)
+	account, err := s.flow.RefreshSupabaseSession(r.Context(), accountReq)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})
 		return
@@ -584,7 +710,18 @@ func (s *Server) handlePKCEToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "detail": "auth_code 和 code_verifier 都是必填项"})
 		return
 	}
-	payload, err := s.flow.ExchangePKCEToken(r.Context(), strings.TrimSpace(req.AuthCode), strings.TrimSpace(req.CodeVerifier))
+	proxyURL := strings.TrimSpace(s.cfg.DefaultProxyURL)
+	if req.AccountID > 0 {
+		if existing, err := s.db.GetAccount(r.Context(), req.AccountID); err == nil && existing != nil && strings.TrimSpace(existing.ProxyURL) != "" {
+			proxyURL = strings.TrimSpace(existing.ProxyURL)
+		}
+	}
+	if proxyURL == "" {
+		if cfg, err := s.db.GetProxyConfig(r.Context()); err == nil && cfg != nil && cfg.ProxyEnabled {
+			proxyURL = strings.TrimSpace(cfg.ProxyURL)
+		}
+	}
+	payload, err := s.flow.ExchangePKCETokenWithProxy(r.Context(), proxyURL, strings.TrimSpace(req.AuthCode), strings.TrimSpace(req.CodeVerifier))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "detail": err.Error()})
 		return
@@ -592,43 +729,39 @@ func (s *Server) handlePKCEToken(w http.ResponseWriter, r *http.Request) {
 	supabaseAccessToken := stringFromMap(payload, "access_token")
 	refreshToken := stringFromMap(payload, "refresh_token")
 	providerToken := stringFromMap(payload, "provider_token")
-	providerRefreshToken := stringFromMap(payload, "provider_refresh_token")
-	flowBearer := providerToken
-	if providerToken != "" {
-		flowAccount := domain.Account{
-			ProviderToken:        providerToken,
-			ProviderRefreshToken: providerRefreshToken,
-		}
-		if cfg, err := s.db.GetProxyConfig(r.Context()); err == nil && cfg != nil && cfg.ProxyEnabled {
-			flowAccount.ProxyURL = strings.TrimSpace(cfg.ProxyURL)
-		} else {
-			flowAccount.ProxyURL = strings.TrimSpace(s.cfg.DefaultProxyURL)
-		}
-		if bearer, err := s.flow.SaveGoogle(r.Context(), flowAccount); err == nil && bearer != "" {
-			flowBearer = bearer
-		}
+	providerRefreshToken := ""
+	if s.cfg.PersistProviderRefreshToken {
+		providerRefreshToken = stringFromMap(payload, "provider_refresh_token")
 	}
+	flowBearer := firstNonEmpty(supabaseAccessToken, providerToken)
 	result := map[string]any{
-		"success":                true,
-		"access_token":           supabaseAccessToken,
-		"refresh_token":          refreshToken,
-		"provider_token":         providerToken,
-		"provider_refresh_token": providerRefreshToken,
-		"flow_bearer":            flowBearer,
+		"success":        true,
+		"access_token":   supabaseAccessToken,
+		"refresh_token":  refreshToken,
+		"provider_token": providerToken,
+		"flow_bearer":    flowBearer,
+	}
+	if s.cfg.PersistProviderRefreshToken {
+		result["provider_refresh_token"] = providerRefreshToken
 	}
 	if req.AccountID > 0 {
 		fields := map[string]any{
-			"refresh_token":          refreshToken,
-			"provider_token":         providerToken,
-			"provider_refresh_token": providerRefreshToken,
-			"flow_bearer":            flowBearer,
-			"access_token":           flowBearer,
-			"last_refresh_result":    "pkce_token_exchange_success",
-			"last_refresh_at":        time.Now().UTC(),
+			"refresh_token":       refreshToken,
+			"provider_token":      providerToken,
+			"flow_bearer":         flowBearer,
+			"access_token":        flowBearer,
+			"last_refresh_result": "pkce_token_exchange_success",
+			"last_refresh_at":     time.Now().UTC(),
+		}
+		if s.cfg.PersistProviderRefreshToken {
+			fields["provider_refresh_token"] = providerRefreshToken
+		} else {
+			fields["provider_refresh_token"] = ""
 		}
 		_ = s.db.UpdateAccountFields(r.Context(), req.AccountID, fields)
-		account, _ := s.db.GetAccount(r.Context(), req.AccountID)
-		result["account"] = account
+		if account, err := s.db.GetAccount(r.Context(), req.AccountID); err == nil && account != nil {
+			result["account"] = publicAccount(*account, false)
+		}
 	}
 	writeJSON(w, http.StatusOK, result)
 }
@@ -644,7 +777,7 @@ func (s *Server) handleRefreshAT(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "detail": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "token": account})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "token": publicAccount(*account, false)})
 }
 
 func (s *Server) handleRefreshCredits(w http.ResponseWriter, r *http.Request) {
@@ -658,7 +791,7 @@ func (s *Server) handleRefreshCredits(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "detail": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "credits": account.Credits, "token": account})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "credits": account.Credits, "token": publicAccount(*account, false)})
 }
 
 func (s *Server) handleTestToken(w http.ResponseWriter, r *http.Request) {

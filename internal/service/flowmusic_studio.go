@@ -96,11 +96,12 @@ func newToolCallUUID() string {
 }
 
 // ResolveAccountBearer returns the effective Supabase JWT or FlowBearer for an account.
+// Explicit AT/FlowBearer takes precedence over stale Cookies JWT.
 func (c *FlowMusicClient) ResolveAccountBearer(account domain.Account) string {
-	if bearer := extractSupabaseJWT(account.Cookies); bearer != "" {
+	if bearer := normalizeBearerToken(firstNonEmpty(account.AT, account.FlowBearer)); bearer != "" {
 		return bearer
 	}
-	return normalizeBearerToken(firstNonEmpty(account.AT, account.FlowBearer))
+	return extractSupabaseJWT(account.Cookies)
 }
 
 // StopConversation asks FlowMusic to cancel an in-flight generation conversation.
@@ -129,11 +130,12 @@ func (c *FlowMusicClient) SendToolCall(
 ) (string, string, error) {
 	modelSpec := flowModelSpec(model)
 	clientCtx := map[string]any{
-		"ghostwriter_version": modelSpec.GhostwriterVersion,
-		"selected_model":      modelSpec.SelectedModel,
-		"song_queue":          []any{},
-		"lyrics_id_map":       map[string]any{},
-		"client_platform":     "web",
+		"ghostwriter_version":  modelSpec.GhostwriterVersion,
+		"selected_model":       modelSpec.SelectedModel,
+		"song_queue":           []any{},
+		"lyrics_id_map":        map[string]any{},
+		"client_platform":      "web",
+		"clarifying_questions": false,
 	}
 	if mono {
 		clientCtx["is_mono_app"] = true
@@ -266,12 +268,13 @@ func (c *FlowMusicClient) GetOrCreateMonoMainChat(ctx context.Context, account d
 func (c *FlowMusicClient) StartMonoConversation(ctx context.Context, account domain.Account, conversationID, prompt, model string) (MonoStreamResult, error) {
 	modelSpec := flowModelSpec(model)
 	clientCtx := map[string]any{
-		"is_mono_app":         true,
-		"song_queue":          []any{},
-		"selected_model":      modelSpec.SelectedModel,
-		"lyrics_id_map":       map[string]any{},
-		"ghostwriter_version": modelSpec.GhostwriterVersion,
-		"client_platform":     "web",
+		"is_mono_app":          true,
+		"song_queue":           []any{},
+		"selected_model":       modelSpec.SelectedModel,
+		"lyrics_id_map":        map[string]any{},
+		"ghostwriter_version":  modelSpec.GhostwriterVersion,
+		"client_platform":      "web",
+		"clarifying_questions": false,
 	}
 	body := map[string]any{
 		"parts": []ConversationPart{
@@ -323,7 +326,11 @@ func (c *FlowMusicClient) StreamMonoConversation(
 		return result, err
 	}
 	c.applyFlowHeaders(req, &account)
-	resp, err := c.getStreamHTTPClient(account.ProxyURL).Do(req)
+	streamClient, err := c.getStreamHTTPClientForAccount(account.ID, account.ProxyURL)
+	if err != nil {
+		return result, err
+	}
+	resp, err := streamClient.Do(req)
 	if err != nil {
 		return result, err
 	}
@@ -459,7 +466,11 @@ func (c *FlowMusicClient) DownloadClipAudio(ctx context.Context, account domain.
 		return nil, err
 	}
 	c.applyFlowHeaders(req, &account)
-	resp, err := c.getStreamHTTPClient(account.ProxyURL).Do(req)
+	streamClient, err := c.getStreamHTTPClientForAccount(account.ID, account.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := streamClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -527,7 +538,11 @@ func (c *FlowMusicClient) UploadAudio(ctx context.Context, account domain.Accoun
 	}
 	c.applyFlowHeaders(req, &account)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
-	resp, err := c.getHTTPClient(account.ProxyURL).Do(req)
+	httpClient, err := c.getHTTPClientForAccount(account.ID, account.ProxyURL)
+	if err != nil {
+		return AudioUploadResult{}, err
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return AudioUploadResult{}, err
 	}
@@ -866,19 +881,22 @@ func (c *FlowMusicClient) UpstreamWebSocketURL(wsPath string) string {
 // DialUpstreamWebSocket opens a proxy-aware WebSocket connection to FlowMusic's
 // realtime backend (/ws/realtime or /ws).
 func (c *FlowMusicClient) DialUpstreamWebSocket(ctx context.Context, account domain.Account, wsPath string) (*websocket.Conn, error) {
+	parsedProxy, err := ParseAndValidateProxyURL(account.ProxyURL, c.cfg.StrictProxy)
+	if err != nil {
+		return nil, err
+	}
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 20 * time.Second,
-		Proxy:            http.ProxyFromEnvironment,
 		TLSClientConfig:  &tls.Config{InsecureSkipVerify: c.cfg.TLSInsecureSkipVerify},
 	}
-	if rawProxy := strings.TrimSpace(account.ProxyURL); rawProxy != "" {
-		if pu, err := url.Parse(rawProxy); err == nil {
-			dialer.Proxy = http.ProxyURL(pu)
-		}
+	if parsedProxy != nil {
+		dialer.Proxy = http.ProxyURL(parsedProxy)
+	} else if !c.cfg.StrictProxy {
+		dialer.Proxy = http.ProxyFromEnvironment
 	}
 	headers := http.Header{}
 	headers.Set("Origin", c.cfg.FlowMusicBaseURL)
-	headers.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome Safari")
+	headers.Set("User-Agent", defaultChromeUserAgent)
 	if bearer := c.ResolveAccountBearer(account); bearer != "" {
 		headers.Set("Authorization", "Bearer "+bearer)
 	}

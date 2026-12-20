@@ -22,7 +22,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound             = errors.New("not found")
+	ErrRefreshTokenConflict = errors.New("refresh token compare-and-swap conflict")
+)
 
 const postgresCacheTTL = 2 * time.Second
 
@@ -112,7 +115,7 @@ func New(ctx context.Context, cfg config.Config) (*Store, error) {
 			dsn = filepath.Join(cfg.DataDir, "flowmusic2api.db")
 		}
 		if dsn != ":memory:" && !strings.Contains(dsn, "mode=memory") {
-			if err := os.MkdirAll(filepath.Dir(dsn), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(dsn), 0o700); err != nil {
 				return nil, err
 			}
 		}
@@ -323,6 +326,7 @@ func compatibilityColumns() []compatibilityColumn {
 		{"accounts", "last_refresh_result", "last_refresh_result TEXT NOT NULL DEFAULT ''", "last_refresh_result TEXT NOT NULL DEFAULT ''"},
 		{"accounts", "last_used_at", "last_used_at TIMESTAMP NULL", "last_used_at TIMESTAMPTZ NULL"},
 		{"accounts", "credits", "credits INTEGER NOT NULL DEFAULT 0", "credits INTEGER NOT NULL DEFAULT 0"},
+		{"accounts", "credits_updated_at", "credits_updated_at TIMESTAMP NULL", "credits_updated_at TIMESTAMPTZ NULL"},
 		{"accounts", "tokens_remaining", "tokens_remaining REAL NOT NULL DEFAULT 0", "tokens_remaining DOUBLE PRECISION NOT NULL DEFAULT 0"},
 		{"accounts", "subscription_tier", "subscription_tier TEXT NOT NULL DEFAULT ''", "subscription_tier TEXT NOT NULL DEFAULT ''"},
 		{"accounts", "use_count", "use_count INTEGER NOT NULL DEFAULT 0", "use_count INTEGER NOT NULL DEFAULT 0"},

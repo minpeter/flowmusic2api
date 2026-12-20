@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"flowmusic2api/internal/domain"
@@ -20,6 +22,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 )
+
+var sseKeepaliveInterval = 15 * time.Second
 
 func (s *Server) handleGetCacheConfig(w http.ResponseWriter, r *http.Request) {
 	cfg, err := s.db.GetCacheConfig(r.Context())
@@ -274,6 +278,9 @@ func (s *Server) handleUpdateAdminConfig(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	if username != current.Username {
+		s.invalidateAllAdminTokens()
+	}
 	updated, _ := s.db.GetAdminConfig(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "config": updated})
 }
@@ -297,6 +304,17 @@ func (s *Server) handleAdminPassword(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "detail": "旧密码不正确"})
 		return
 	}
+	if strings.TrimSpace(req.NewPassword) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "detail": "新密码不能为空"})
+		return
+	}
+	if s.cfg.StrictSecurity {
+		lowerPw := strings.ToLower(strings.TrimSpace(req.NewPassword))
+		if len(strings.TrimSpace(req.NewPassword)) < 12 || lowerPw == "admin" || lowerPw == "admin123" || lowerPw == "password" || lowerPw == "123456" || lowerPw == "changeme" || lowerPw == "change-me" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "detail": "严格安全模式下新密码长度至少 12 位且不能使用弱口令"})
+			return
+		}
+	}
 	hash, err := hashPassword(req.NewPassword)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -309,6 +327,7 @@ func (s *Server) handleAdminPassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.invalidateAllAdminTokens()
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
@@ -472,6 +491,38 @@ func (s *Server) handleProxyConfig(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) validateProxyTestURL(rawURL string) (*url.URL, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("invalid test_url: %w", err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if host == "" {
+		return nil, fmt.Errorf("test_url host is required")
+	}
+	if parsed.User != nil {
+		return nil, fmt.Errorf("test_url must not include userinfo")
+	}
+	// Exact configured FlowMusic/Supabase base URL hosts are allowed (supports local httptest in unit tests).
+	for _, configured := range []string{s.cfg.FlowMusicBaseURL, s.cfg.SupabaseBaseURL} {
+		if base, err := url.Parse(strings.TrimSpace(configured)); err == nil && base.Host != "" {
+			if strings.EqualFold(base.Host, parsed.Host) && strings.EqualFold(base.Scheme, scheme) {
+				return parsed, nil
+			}
+		}
+	}
+	if scheme != "https" {
+		return nil, fmt.Errorf("test_url must use https scheme")
+	}
+	switch host {
+	case "flowmusic.app", "www.flowmusic.app", "sb.flowmusic.app", "wb.flowmusic.app":
+		return parsed, nil
+	default:
+		return nil, fmt.Errorf("test_url host %q is not in allowlist (allowed: flowmusic.app, www.flowmusic.app, sb.flowmusic.app, wb.flowmusic.app)", host)
+	}
+}
+
 func (s *Server) handleProxyTest(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ProxyURL string `json:"proxy_url"`
@@ -483,8 +534,25 @@ func (s *Server) handleProxyTest(w http.ResponseWriter, r *http.Request) {
 	if targetURL == "" {
 		targetURL = "https://www.flowmusic.app/"
 	}
-	client := svc.NewHTTPClient(s.cfg, req.ProxyURL)
+	if _, err := s.validateProxyTestURL(targetURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error(), "elapsed_ms": time.Since(start).Milliseconds()})
+		return
+	}
+	client, err := svc.NewHTTPClientStrict(s.cfg, req.ProxyURL)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error(), "elapsed_ms": time.Since(start).Milliseconds()})
+		return
+	}
 	defer client.CloseIdleConnections()
+	client.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("proxy test stopped after 5 redirects")
+		}
+		if _, err := s.validateProxyTestURL(nextReq.URL.String()); err != nil {
+			return fmt.Errorf("proxy test redirect blocked: %w", err)
+		}
+		return nil
+	}
 	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, targetURL, nil)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"success": false, "message": err.Error(), "elapsed_ms": time.Since(start).Milliseconds()})
@@ -600,6 +668,10 @@ func (s *Server) handleYun139Unsupported(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleGuestConfig(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.EnableGuest {
+		writeOpenAIError(w, http.StatusForbidden, fmt.Errorf("guest trial is disabled (set FLOWMUSIC_ENABLE_GUEST=true to enable)"))
+		return
+	}
 	cfg, _ := s.db.GetAdminConfigSnapshot(r.Context())
 	enabled := cfg != nil && cfg.GuestTrialEnabled
 	maxDaily := 0
@@ -639,6 +711,10 @@ func (s *Server) handleGuestConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGuestChatCompletions(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.EnableGuest {
+		writeOpenAIError(w, http.StatusForbidden, fmt.Errorf("guest trial is disabled (set FLOWMUSIC_ENABLE_GUEST=true to enable)"))
+		return
+	}
 	cfg, _ := s.db.GetAdminConfigSnapshot(r.Context())
 	if cfg == nil || !cfg.GuestTrialEnabled {
 		writeOpenAIError(w, http.StatusForbidden, fmt.Errorf("guest trial is disabled"))
@@ -659,6 +735,10 @@ func (s *Server) handleGuestChatCompletions(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleGuestAudioGenerations(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.EnableGuest {
+		writeOpenAIError(w, http.StatusForbidden, fmt.Errorf("guest trial is disabled (set FLOWMUSIC_ENABLE_GUEST=true to enable)"))
+		return
+	}
 	cfg, _ := s.db.GetAdminConfigSnapshot(r.Context())
 	if cfg == nil || !cfg.GuestTrialEnabled {
 		writeOpenAIError(w, http.StatusForbidden, fmt.Errorf("guest trial is disabled"))
@@ -676,6 +756,11 @@ func (s *Server) handleGuestAudioGenerations(w http.ResponseWriter, r *http.Requ
 	defer release()
 	s.handleAudioGenerations(w, r)
 	s.incrementGuestUsage(r)
+}
+
+func isLyria4DirectModel(modelID string) bool {
+	spec, ok := domain.ResolveGenerationModel(modelID)
+	return ok && spec.Direct && strings.EqualFold(spec.SelectedModel, "Lyria 4")
 }
 
 func (s *Server) handleAudioGenerations(w http.ResponseWriter, r *http.Request) {
@@ -699,7 +784,16 @@ func (s *Server) handleAudioGenerations(w http.ResponseWriter, r *http.Request) 
 		writeOpenAIError(w, http.StatusBadRequest, err)
 		return
 	}
-	out, err := s.generation.Generate(r.Context(), prompt, model)
+	var out svc.GenerationOutput
+	if isLyria4DirectModel(model) {
+		out, err = s.studio.GenerateMusic(r.Context(), svc.StudioGenerateRequest{
+			Prompt: prompt,
+			Model:  model,
+			Mode:   "direct",
+		}, nil)
+	} else {
+		out, err = s.generation.Generate(r.Context(), prompt, model)
+	}
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadGateway, err)
 		return
@@ -773,10 +867,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	responseID := "chatcmpl-flowmusic-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	created := time.Now().Unix()
-	useStudio := req.hasStudioParams()
+	useStudio := req.hasStudioParams() || isLyria4DirectModel(model)
+	studioReq := req.toStudioRequest(prompt, model)
+	if strings.TrimSpace(studioReq.Mode) == "" && isLyria4DirectModel(model) {
+		studioReq.Mode = "direct"
+	}
 	if req.Stream {
 		if useStudio {
-			s.streamChatCompletionStudio(r.Context(), w, responseID, created, model, req.toStudioRequest(prompt, model))
+			s.streamChatCompletionStudio(r.Context(), w, responseID, created, model, studioReq)
 			return
 		}
 		s.streamChatCompletionGeneration(r.Context(), w, responseID, created, model, prompt)
@@ -784,7 +882,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	var out svc.GenerationOutput
 	if useStudio {
-		out, err = s.studio.GenerateMusic(r.Context(), req.toStudioRequest(prompt, model), nil)
+		out, err = s.studio.GenerateMusic(r.Context(), studioReq, nil)
 	} else {
 		out, err = s.generation.Generate(r.Context(), prompt, model)
 	}
@@ -819,10 +917,12 @@ func (s *Server) streamChatCompletionStudio(ctx context.Context, w http.Response
 	stream.writeChunk(responseID, created, model, map[string]any{"role": "assistant"}, nil)
 	stream.flush()
 
+	stopKeepalive := stream.startKeepalive(ctx)
 	lastProgress := ""
 	out, err := s.studio.GenerateMusic(ctx, req, func(progress svc.GenerationProgress) {
 		message := strings.TrimSpace(progress.Message)
 		if message == "" || message == lastProgress {
+			stream.writePing()
 			return
 		}
 		lastProgress = message
@@ -831,6 +931,7 @@ func (s *Server) streamChatCompletionStudio(ctx context.Context, w http.Response
 		}
 		stream.writeReasoningChunk(responseID, created, model, message+"\n")
 	})
+	stopKeepalive()
 	if err != nil {
 		stream.writeError(err)
 		stream.done()
@@ -845,10 +946,12 @@ func (s *Server) streamChatCompletionGeneration(ctx context.Context, w http.Resp
 	stream.writeChunk(responseID, created, model, map[string]any{"role": "assistant"}, nil)
 	stream.flush()
 
+	stopKeepalive := stream.startKeepalive(ctx)
 	lastProgress := ""
 	out, err := s.generation.GenerateWithProgress(ctx, prompt, model, func(progress svc.GenerationProgress) {
 		message := strings.TrimSpace(progress.Message)
 		if message == "" || message == lastProgress {
+			stream.writePing()
 			return
 		}
 		lastProgress = message
@@ -857,6 +960,7 @@ func (s *Server) streamChatCompletionGeneration(ctx context.Context, w http.Resp
 		}
 		stream.writeReasoningChunk(responseID, created, model, message+"\n")
 	})
+	stopKeepalive()
 	if err != nil {
 		stream.writeError(err)
 		stream.done()
@@ -876,6 +980,7 @@ func (s *Server) streamChatCompletion(w http.ResponseWriter, responseID string, 
 }
 
 type chatCompletionStream struct {
+	mu      sync.Mutex
 	writer  *bufio.Writer
 	flusher http.Flusher
 }
@@ -891,10 +996,54 @@ func newChatCompletionStream(w http.ResponseWriter) *chatCompletionStream {
 	return stream
 }
 
-func (s *chatCompletionStream) flush() {
+func (s *chatCompletionStream) flushLocked() {
 	_ = s.writer.Flush()
 	if s.flusher != nil {
 		s.flusher.Flush()
+	}
+}
+
+func (s *chatCompletionStream) flush() {
+	s.mu.Lock()
+	s.flushLocked()
+	s.mu.Unlock()
+}
+
+func (s *chatCompletionStream) writePing() {
+	s.mu.Lock()
+	_, _ = s.writer.WriteString(": ping\n\n")
+	s.flushLocked()
+	s.mu.Unlock()
+}
+
+func (s *chatCompletionStream) startKeepalive(ctx context.Context) func() {
+	interval := sseKeepaliveInterval
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.writePing()
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(done)
+			<-stopped
+		})
 	}
 }
 
@@ -907,14 +1056,28 @@ func (s *chatCompletionStream) writeChunk(responseID string, created int64, mode
 		"choices": []map[string]any{{"delta": delta, "index": 0, "finish_reason": finishReason}},
 	}
 	data, _ := json.Marshal(chunk)
+	s.mu.Lock()
 	_, _ = s.writer.WriteString("data: ")
 	_, _ = s.writer.Write(data)
 	_, _ = s.writer.WriteString("\n\n")
+	s.mu.Unlock()
 }
 
 func (s *chatCompletionStream) writeReasoningChunk(responseID string, created int64, model string, content string) {
-	s.writeChunk(responseID, created, model, map[string]any{"reasoning_content": content}, nil)
-	s.flush()
+	chunk := map[string]any{
+		"id":      responseID,
+		"object":  "chat.completion.chunk",
+		"created": created,
+		"model":   model,
+		"choices": []map[string]any{{"delta": map[string]any{"reasoning_content": content}, "index": 0, "finish_reason": nil}},
+	}
+	data, _ := json.Marshal(chunk)
+	s.mu.Lock()
+	_, _ = s.writer.WriteString("data: ")
+	_, _ = s.writer.Write(data)
+	_, _ = s.writer.WriteString("\n\n")
+	s.flushLocked()
+	s.mu.Unlock()
 }
 
 func (s *chatCompletionStream) writeError(err error) {
@@ -929,15 +1092,19 @@ func (s *chatCompletionStream) writeError(err error) {
 		},
 	}
 	data, _ := json.Marshal(payload)
+	s.mu.Lock()
 	_, _ = s.writer.WriteString("data: ")
 	_, _ = s.writer.Write(data)
 	_, _ = s.writer.WriteString("\n\n")
-	s.flush()
+	s.flushLocked()
+	s.mu.Unlock()
 }
 
 func (s *chatCompletionStream) done() {
+	s.mu.Lock()
 	_, _ = s.writer.WriteString("data: [DONE]\n\n")
-	s.flush()
+	s.flushLocked()
+	s.mu.Unlock()
 }
 
 type chatCompletionRequest struct {

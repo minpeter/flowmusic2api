@@ -260,14 +260,16 @@ func TestEnsureDefaultsSeedsInitialAccountFromEnvironmentConfig(t *testing.T) {
 		t.Fatalf("ListAccounts() error = %v", err)
 	}
 	if len(accounts) != 1 {
-		t.Fatalf("seeded account should be upserted, got %d accounts", len(accounts))
+		t.Fatalf("seeded account should not duplicate on second EnsureDefaults, got %d accounts", len(accounts))
 	}
 	account, err = db.GetAccountByEmail(ctx, "seed@example.test")
 	if err != nil {
-		t.Fatalf("GetAccountByEmail() after upsert error = %v", err)
+		t.Fatalf("GetAccountByEmail() after second EnsureDefaults error = %v", err)
 	}
-	if account.FlowBearer != "rotated-flow-bearer" || account.RefreshToken != "rotated-refresh-token" {
-		t.Fatalf("seeded account was not updated from env: %+v", account)
+	// Hardening invariant: bootstrap env seed MUST NOT overwrite an existing DB account
+	// (prevents clobbering rotated single-use refresh tokens on container restart).
+	if account.FlowBearer != "flow-bearer" || account.RefreshToken != "refresh-token" {
+		t.Fatalf("EnsureDefaults() overwrote existing DB account from env: %+v", account)
 	}
 }
 

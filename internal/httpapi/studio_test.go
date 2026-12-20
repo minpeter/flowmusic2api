@@ -47,8 +47,11 @@ func newStudioTestServer(t *testing.T, upstreamURL string) (*Server, *store.Stor
 		UpstreamTimeout:      5 * time.Second,
 		GenerationTimeout:    10 * time.Second,
 		StreamIdleTimeout:    5 * time.Second,
-		TokenRefreshInterval: time.Hour,
-		TokenRefreshLead:     time.Minute,
+		TokenRefreshInterval:     time.Hour,
+		TokenRefreshLead:         time.Minute,
+		EnableVideo:              true,
+		EnableAccountSettingsAPI: true,
+		EnableRealtimeWS:         true,
 	}
 	db, err := store.New(ctx, cfg)
 	if err != nil {

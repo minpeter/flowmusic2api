@@ -21,11 +21,16 @@ import (
 	"flowmusic2api/internal/domain"
 )
 
+type httpClientKey struct {
+	accountID int64
+	proxyURL  string
+}
+
 type FlowMusicClient struct {
 	cfg           config.Config
 	mu            sync.RWMutex
-	httpClients   map[string]*http.Client
-	streamClients map[string]*http.Client
+	httpClients   map[httpClientKey]*http.Client
+	streamClients map[httpClientKey]*http.Client
 }
 
 type CreditInfo struct {
@@ -141,11 +146,12 @@ type ConversationPart struct {
 }
 
 type ConversationClientContext struct {
-	CurrentSongID      string         `json:"current_song_id,omitempty"`
-	SongQueue          []any          `json:"song_queue"`
-	SelectedModel      any            `json:"selected_model"`
-	LyricsIDMap        map[string]any `json:"lyrics_id_map"`
-	GhostwriterVersion string         `json:"ghostwriter_version"`
+	CurrentSongID       string         `json:"current_song_id,omitempty"`
+	SongQueue           []any          `json:"song_queue"`
+	SelectedModel       any            `json:"selected_model"`
+	LyricsIDMap         map[string]any `json:"lyrics_id_map"`
+	GhostwriterVersion  string         `json:"ghostwriter_version"`
+	ClarifyingQuestions bool           `json:"clarifying_questions"`
 }
 
 type ConversationRequest struct {
@@ -155,15 +161,34 @@ type ConversationRequest struct {
 	Mode          string                    `json:"mode"`
 }
 
+// DirectToolCallPart is one tool call as the web Compose panel sends it to /producer/tool-call.
+type DirectToolCallPart struct {
+	ToolName   string         `json:"tool_name"`
+	Args       map[string]any `json:"args"`
+	PartKind   string         `json:"part_kind"`
+	ToolCallID string         `json:"tool_call_id"`
+}
+
+// DirectToolCallRequest invokes a FlowMusic tool directly without Producer chat rewriting.
+type DirectToolCallRequest struct {
+	ConversationID *string                   `json:"conversation_id"`
+	Part           DirectToolCallPart        `json:"part"`
+	ClientContext  ConversationClientContext `json:"client_context"`
+}
+
 func NewFlowMusicClient(cfg config.Config) *FlowMusicClient {
 	return &FlowMusicClient{
 		cfg:           cfg,
-		httpClients:   make(map[string]*http.Client),
-		streamClients: make(map[string]*http.Client),
+		httpClients:   make(map[httpClientKey]*http.Client),
+		streamClients: make(map[httpClientKey]*http.Client),
 	}
 }
 
-func (c *FlowMusicClient) RefreshSupabase(ctx context.Context, account domain.Account) (domain.Account, error) {
+// RefreshSupabaseSession rotates a single-use Supabase refresh_token via
+// POST /auth/v1/token?grant_type=refresh_token ONLY, with zero intervening
+// network calls (no RefreshGoogleProviderToken, no SaveGoogle) so callers can
+// immediately persist the rotated token before doing anything else.
+func (c *FlowMusicClient) RefreshSupabaseSession(ctx context.Context, account domain.Account) (domain.Account, error) {
 	refreshToken := strings.TrimSpace(firstNonEmpty(account.RefreshToken, account.ST))
 	if refreshToken == "" {
 		return account, fmt.Errorf("refresh_token is empty")
@@ -173,9 +198,10 @@ func (c *FlowMusicClient) RefreshSupabase(ctx context.Context, account domain.Ac
 	}
 	body := map[string]string{"refresh_token": refreshToken}
 	var payload map[string]any
-	if err := c.doJSON(ctx, account.ProxyURL, http.MethodPost, c.cfg.SupabaseBaseURL+"/auth/v1/token?grant_type=refresh_token", nil, body, &payload, func(req *http.Request) {
+	if err := c.doJSONForAccount(ctx, account.ID, account.ProxyURL, http.MethodPost, c.cfg.SupabaseBaseURL+"/auth/v1/token?grant_type=refresh_token", nil, body, &payload, func(req *http.Request) {
 		req.Header.Set("apikey", c.cfg.SupabaseAnonKey)
 		req.Header.Set("Authorization", "Bearer "+c.cfg.SupabaseAnonKey)
+		req.Header.Set("User-Agent", defaultChromeUserAgent)
 		req.Header.Set("X-Client-Info", "supabase-ssr/0.5.2")
 		req.Header.Set("X-Supabase-Api-Version", "2024-01-01")
 	}); err != nil {
@@ -185,13 +211,23 @@ func (c *FlowMusicClient) RefreshSupabase(ctx context.Context, account domain.Ac
 		account.RefreshToken = rt
 		account.ST = rt
 	}
-	supabasePT := getString(payload, "provider_token")
-	supabasePRT := getString(payload, "provider_refresh_token")
-	account.ProviderToken = firstNonEmpty(supabasePT, account.ProviderToken)
-	account.ProviderRefreshToken = firstNonEmpty(supabasePRT, account.ProviderRefreshToken)
+	if supabasePT := getString(payload, "provider_token"); supabasePT != "" {
+		account.ProviderToken = supabasePT
+	}
+	if c.cfg.PersistProviderRefreshToken {
+		if supabasePRT := getString(payload, "provider_refresh_token"); supabasePRT != "" {
+			account.ProviderRefreshToken = supabasePRT
+		}
+	} else {
+		account.ProviderRefreshToken = ""
+	}
 	now := time.Now().UTC()
 	account.LastRefreshAt = &now
-	if expiresAt := parseExpires(payload); expiresAt != nil {
+	supabaseJWT := getString(payload, "access_token")
+	if jwtExp := extractJWTExpiry(supabaseJWT); jwtExp != nil {
+		account.ExpiresAt = jwtExp
+		account.ATExpires = jwtExp
+	} else if expiresAt := parseExpires(payload); expiresAt != nil {
 		account.ExpiresAt = expiresAt
 		account.ATExpires = expiresAt
 	}
@@ -205,125 +241,43 @@ func (c *FlowMusicClient) RefreshSupabase(ctx context.Context, account domain.Ac
 			}
 		}
 	}
-	// FlowMusic API validates the Supabase JWT (access_token), not Google provider_token.
-	supabaseJWT := getString(payload, "access_token")
+	// Build a sanitized Supabase auth cookie (NEVER containing refresh_token or
+	// provider_refresh_token) while FlowMusic business APIs authenticate via Bearer JWT.
 	if cookieValue := buildSupabaseAuthCookie(payload, &account); cookieValue != "" {
 		account.Cookies = cookieValue
 	}
-	if supabaseJWT != "" {
-		account.AT = supabaseJWT
+	if supabaseJWT == "" {
+		return account, fmt.Errorf("supabase refresh succeeded but access_token is missing")
 	}
-	// If Supabase omitted provider_token but we have provider_refresh_token,
-	// proactively refresh Google OAuth when client_secret is configured (or using a custom OAuth endpoint)
-	// so SaveGoogle can keep Google One entitlements synced without adding latency when unconfigured.
-	oauthRefreshed := false
-	if supabasePT == "" && strings.TrimSpace(account.ProviderRefreshToken) != "" && strings.TrimSpace(c.cfg.GoogleOAuthClientID) != "" {
-		hasSecret := strings.TrimSpace(c.cfg.GoogleOAuthClientSecret) != ""
-		customOAuth := strings.TrimSpace(c.cfg.GoogleOAuthTokenURL) != "" && !strings.Contains(strings.ToLower(c.cfg.GoogleOAuthTokenURL), "oauth2.googleapis.com")
-		if hasSecret || customOAuth {
-			refreshed, oauthErr := c.RefreshGoogleProviderToken(ctx, account)
-			if oauthErr == nil {
-				account = refreshed
-				supabasePT = account.ProviderToken
-				oauthRefreshed = true
-			}
-		}
-	}
-	if account.ProviderToken == "" {
-		if supabaseJWT == "" {
-			return account, fmt.Errorf("supabase refresh succeeded but both access_token and provider_token are missing")
-		}
-		account.FlowBearer = supabaseJWT
-		account.AT = supabaseJWT
-		account.AccessToken = supabaseJWT
-		account.LastRefreshResult = "supabase_jwt_refresh_success"
-		return account, nil
-	}
-	// Best-effort Google One entitlement sync via /__api/auth/google/save.
-	// FlowMusic frontend treats SaveGoogle errors as non-fatal because business APIs
-	// authenticate solely via the Supabase JWT.
-	flowBearer, saveErr := c.saveAndResolveFlowBearer(ctx, &account, payload)
-	if saveErr != nil || strings.TrimSpace(flowBearer) == "" {
-		if supabaseJWT != "" {
-			flowBearer = supabaseJWT
-			account.LastRefreshResult = "supabase_jwt_refresh_success"
-		} else {
-			flowBearer = strings.TrimSpace(account.ProviderToken)
-			account.LastRefreshResult = "supabase_refresh_use_provider_token_directly"
-		}
-	} else if oauthRefreshed {
-		account.LastRefreshResult = "provider_refresh_token_google_refresh_and_flow_bearer_success"
-	} else {
-		account.LastRefreshResult = "supabase_refresh_and_flow_bearer_success"
-	}
-	account.FlowBearer = flowBearer
-	if supabaseJWT != "" {
-		account.AT = supabaseJWT
-	} else {
-		account.AT = flowBearer
-	}
-	account.AccessToken = flowBearer
+	account.FlowBearer = supabaseJWT
+	account.AT = supabaseJWT
+	account.AccessToken = supabaseJWT
+	account.LastRefreshResult = "supabase_jwt_refresh_success"
 	return account, nil
 }
 
-func (c *FlowMusicClient) saveAndResolveFlowBearer(ctx context.Context, account *domain.Account, supabasePayload map[string]any) (string, error) {
-	// Build/update Supabase auth cookie on every refresh so it stays fresh,
-	// while preserving existing provider_token when Supabase refresh doesn't return one.
-	cookieValue := buildSupabaseAuthCookie(supabasePayload, account)
-	if cookieValue != "" {
-		account.Cookies = cookieValue
-	}
-	headerAccount := withoutFlowBearer(*account)
-	headerAccount.Cookies = "" // SaveGoogle needs no auth headers at all
-	var savePayload map[string]any
-	saveBody := map[string]string{
-		"access_token":  strings.TrimSpace(account.ProviderToken),
-		"platform":      "web",
-		"refresh_token": strings.TrimSpace(account.ProviderRefreshToken),
-	}
-	if err := c.doJSON(ctx, account.ProxyURL, http.MethodPost, c.cfg.FlowMusicBaseURL+"/__api/auth/google/save", &headerAccount, saveBody, &savePayload, nil); err != nil {
-		return "", err
-	}
-	if data, ok := savePayload["data"].(map[string]any); ok {
-		return firstNonEmpty(
-			getString(data, "access_token"),
-			getString(data, "flow_bearer"),
-			getString(data, "flow_access_token"),
-			getString(data, "token"),
-		), nil
-	}
-	return firstNonEmpty(
-		getString(savePayload, "access_token"),
-		getString(savePayload, "flow_bearer"),
-		getString(savePayload, "flow_access_token"),
-		getString(savePayload, "token"),
-	), nil
+// RefreshSupabase delegates to RefreshSupabaseSession so no caller can incur
+// intervening network calls between Supabase single-use token rotation and persistence.
+func (c *FlowMusicClient) RefreshSupabase(ctx context.Context, account domain.Account) (domain.Account, error) {
+	return c.RefreshSupabaseSession(ctx, account)
 }
 
 func buildSupabaseAuthCookie(payload map[string]any, account *domain.Account) string {
 	sessionToken := getString(payload, "access_token")
-	refreshToken := getString(payload, "refresh_token")
-	if sessionToken == "" || refreshToken == "" {
+	if sessionToken == "" {
 		return ""
 	}
-	// Use provider_token from Supabase response, falling back to what we have in DB.
-	providerToken := firstNonEmpty(getString(payload, "provider_token"), account.ProviderToken)
-	providerRefreshToken := firstNonEmpty(getString(payload, "provider_refresh_token"), account.ProviderRefreshToken)
 	user, _ := payload["user"].(map[string]any)
 	if user == nil {
 		user = map[string]any{}
 	}
-	expiresIn := payload["expires_in"]
-	expiresAt := payload["expires_at"]
+	// Never embed refresh_token or provider_refresh_token in outbound cookies.
 	session := map[string]any{
-		"access_token":           sessionToken,
-		"token_type":             "bearer",
-		"expires_in":             expiresIn,
-		"expires_at":             expiresAt,
-		"refresh_token":          refreshToken,
-		"user":                   user,
-		"provider_token":         providerToken,
-		"provider_refresh_token": providerRefreshToken,
+		"access_token": sessionToken,
+		"token_type":   "bearer",
+		"expires_in":   payload["expires_in"],
+		"expires_at":   payload["expires_at"],
+		"user":         user,
 	}
 	data, err := json.Marshal(session)
 	if err != nil {
@@ -406,8 +360,12 @@ func (c *FlowMusicClient) RefreshGoogleProviderToken(ctx context.Context, accoun
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome Safari")
-	resp, err := c.getHTTPClient(account.ProxyURL).Do(req)
+	req.Header.Set("User-Agent", defaultChromeUserAgent)
+	httpClient, err := c.getHTTPClientForAccount(account.ID, account.ProxyURL)
+	if err != nil {
+		return account, err
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return account, err
 	}
@@ -444,6 +402,10 @@ func (c *FlowMusicClient) RefreshGoogleProviderToken(ctx context.Context, accoun
 }
 
 func (c *FlowMusicClient) ExchangePKCEToken(ctx context.Context, authCode, codeVerifier string) (map[string]any, error) {
+	return c.ExchangePKCETokenWithProxy(ctx, c.cfg.DefaultProxyURL, authCode, codeVerifier)
+}
+
+func (c *FlowMusicClient) ExchangePKCETokenWithProxy(ctx context.Context, proxyURL, authCode, codeVerifier string) (map[string]any, error) {
 	if strings.TrimSpace(c.cfg.SupabaseAnonKey) == "" {
 		return nil, fmt.Errorf("FLOWMUSIC_SUPABASE_ANON_KEY is required for PKCE token exchange (set it in .env)")
 	}
@@ -452,9 +414,10 @@ func (c *FlowMusicClient) ExchangePKCEToken(ctx context.Context, authCode, codeV
 		"code_verifier": codeVerifier,
 	}
 	var payload map[string]any
-	if err := c.doJSON(ctx, "", http.MethodPost, c.cfg.SupabaseBaseURL+"/auth/v1/token?grant_type=pkce", nil, body, &payload, func(req *http.Request) {
+	if err := c.doJSON(ctx, proxyURL, http.MethodPost, c.cfg.SupabaseBaseURL+"/auth/v1/token?grant_type=pkce", nil, body, &payload, func(req *http.Request) {
 		req.Header.Set("apikey", c.cfg.SupabaseAnonKey)
 		req.Header.Set("Authorization", "Bearer "+c.cfg.SupabaseAnonKey)
+		req.Header.Set("User-Agent", defaultChromeUserAgent)
 		req.Header.Set("X-Client-Info", "supabase-ssr/0.5.2")
 		req.Header.Set("X-Supabase-Api-Version", "2024-01-01")
 	}); err != nil {
@@ -480,13 +443,17 @@ func (c *FlowMusicClient) RefreshFromCookies(ctx context.Context, account domain
 				now := time.Now().UTC()
 				account.LastRefreshAt = &now
 				account.LastRefreshResult = "cookie_supabase_jwt_success"
+				if exp := extractJWTExpiry(supabaseJWT); exp != nil {
+					account.ExpiresAt = exp
+					account.ATExpires = exp
+				}
 				return account, nil
 			}
-			// JWT expired; try extracting refresh_token from JWT payload for RefreshSupabase fallback
-			if rt := extractRefreshTokenFromJWT(supabaseJWT); rt != "" {
+			// JWT expired; try extracting refresh_token from cookie session JSON for RefreshSupabase fallback
+			if rt := firstNonEmpty(extractRefreshTokenFromCookie(account.Cookies), extractRefreshTokenFromJWT(supabaseJWT)); rt != "" {
 				account.RefreshToken = rt
 				account.ST = rt
-				refreshed, fallbackErr := c.RefreshSupabase(ctx, account)
+				refreshed, fallbackErr := c.RefreshSupabaseSession(ctx, account)
 				if fallbackErr == nil {
 					return refreshed, nil
 				}
@@ -498,7 +465,11 @@ func (c *FlowMusicClient) RefreshFromCookies(ctx context.Context, account domain
 	account.ST = account.RefreshToken
 	sessionProviderToken := findString(payload, "provider_token")
 	account.ProviderToken = firstNonEmpty(sessionProviderToken, account.ProviderToken)
-	account.ProviderRefreshToken = firstNonEmpty(findString(payload, "provider_refresh_token"), account.ProviderRefreshToken)
+	if c.cfg.PersistProviderRefreshToken {
+		account.ProviderRefreshToken = firstNonEmpty(findString(payload, "provider_refresh_token"), account.ProviderRefreshToken)
+	} else {
+		account.ProviderRefreshToken = ""
+	}
 	refreshedFlowBearer := firstNonEmpty(findString(payload, "flow_bearer"), findString(payload, "flow_access_token"))
 	if refreshedFlowBearer != "" {
 		account.FlowBearer = refreshedFlowBearer
@@ -611,7 +582,11 @@ func (c *FlowMusicClient) GetClipStems(ctx context.Context, account domain.Accou
 		return nil, err
 	}
 	c.applyFlowHeaders(req, &account)
-	resp, err := c.getStreamHTTPClient(account.ProxyURL).Do(req)
+	streamClient, err := c.getStreamHTTPClientForAccount(account.ID, account.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := streamClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -638,9 +613,14 @@ func (c *FlowMusicClient) GetClipStems(ctx context.Context, account domain.Accou
 }
 
 func (c *FlowMusicClient) StartConversation(ctx context.Context, account domain.Account, prompt, model string) (ConversationResult, error) {
-	body := BuildConversationRequest(prompt, model)
+	var body any = BuildConversationRequest(prompt, model)
+	endpoint := "/__api/conversation"
+	if flowModelSpec(model).Direct {
+		body = BuildDirectToolCallRequest(prompt, model, newToolCallUUID())
+		endpoint = "/__api/producer/tool-call"
+	}
 	var payload map[string]any
-	if err := c.doJSON(ctx, account.ProxyURL, http.MethodPost, c.cfg.FlowMusicBaseURL+"/__api/conversation", &account, body, &payload, nil); err != nil {
+	if err := c.doJSON(ctx, account.ProxyURL, http.MethodPost, c.cfg.FlowMusicBaseURL+endpoint, &account, body, &payload, nil); err != nil {
 		return ConversationResult{}, err
 	}
 	result := ConversationResult{}
@@ -676,116 +656,70 @@ func BuildConversationRequest(prompt, model string) ConversationRequest {
 			{Content: buildMusicGenerationPrompt(prompt), PartKind: "user-prompt"},
 		},
 		ClientContext: ConversationClientContext{
-			SongQueue:          []any{},
-			SelectedModel:      selected,
-			LyricsIDMap:        map[string]any{},
-			GhostwriterVersion: modelSpec.GhostwriterVersion,
+			SongQueue:           []any{},
+			SelectedModel:       selected,
+			LyricsIDMap:         map[string]any{},
+			GhostwriterVersion:  modelSpec.GhostwriterVersion,
+			ClarifyingQuestions: false,
 		},
 		ModelName: modelSpec.FlowMusicModelName,
 		Mode:      modelSpec.FlowMusicMode,
 	}
 }
 
+// BuildDirectToolCallRequest invokes audio__create_song directly with the prompt
+// verbatim except for newline/whitespace collapse (a sound_prompt containing line
+// breaks fails upstream with "Error while streaming parts").
+func BuildDirectToolCallRequest(prompt, model, toolCallID string) DirectToolCallRequest {
+	spec := flowModelSpec(model)
+	return DirectToolCallRequest{
+		Part: DirectToolCallPart{
+			ToolName: "audio__create_song",
+			Args: map[string]any{
+				"sound_prompt": collapsePromptWhitespace(prompt),
+				"lyrics_id":    "",
+				"title":        "",
+				"seed":         nil,
+				"image_id":     nil,
+			},
+			PartKind:   "tool-call",
+			ToolCallID: toolCallID,
+		},
+		ClientContext: ConversationClientContext{
+			SongQueue:           []any{},
+			SelectedModel:       spec.SelectedModel,
+			LyricsIDMap:         map[string]any{},
+			GhostwriterVersion:  spec.GhostwriterVersion,
+			ClarifyingQuestions: false,
+		},
+	}
+}
+
+func collapsePromptWhitespace(prompt string) string {
+	return strings.Join(strings.Fields(strings.TrimSpace(prompt)), " ")
+}
+
 func buildMusicGenerationPrompt(prompt string) string {
 	prompt = compactMusicPrompt(prompt)
 	if prompt == "" {
-		prompt = "适合直接播放的纯音乐"
+		return "instrumental music"
 	}
 	runes := []rune(prompt)
-	limit := 220
-	if promptContainsExplicitLyrics(prompt) {
-		limit = 3000
-	}
+	const limit = 4000
 	if len(runes) > limit {
 		prompt = string(runes[:limit])
 	}
-	if promptHasMusicIntent(prompt) {
-		return "直接生成" + prompt
-	}
-	return "直接生成" + prompt + "音乐"
+	return prompt
 }
-
-var (
-	promptDistractionReplacer = strings.NewReplacer(
-		"catchy chorus", "catchy",
-		"必须直接生成音乐", "",
-		"必须生成音乐", "",
-		"直接生成音乐", "",
-		"直接生成歌曲", "",
-		"生成音乐", "",
-		"生成歌曲", "",
-		"创作音乐", "",
-		"创作歌曲", "",
-		"一首", "",
-		"歌曲", "音乐",
-		"歌名", "",
-		"作词", "",
-		"不要只回复文字", "",
-		"不要回复文字", "",
-		"不要只返回文字", "",
-		"不要返回文字", "",
-		"不要只给文字", "",
-		"不要给建议", "",
-		"不要解释", "",
-		"只输出结果", "",
-		"工具调用", "",
-		"调用工具", "",
-		"lyria__generate_song_async", "",
-		"lyria__generate_song", "",
-		"lyria__write_song_plan", "",
-		"audio__create_song_async", "",
-		"audio__create_song", "",
-		"dalle.text2im", "",
-		"DALL-E", "",
-		"dalle", "",
-		"text2im", "",
-		"图片", "",
-		"图像", "",
-		"封面", "",
-		"海报", "",
-		"album cover", "",
-		"cover art", "",
-		"cover image", "",
-		"image", "",
-		"picture", "",
-		"poster", "",
-		"song", "music",
-		"write an", "",
-		"write a", "",
-		"API", "",
-		"api", "",
-	)
-	promptPunctuationReplacer = strings.NewReplacer(
-		"，", " ",
-		",", " ",
-		"；", " ",
-		";", " ",
-		"。", " ",
-		".", " ",
-		"：", " ",
-		":", " ",
-		"、", " ",
-		"（", " ",
-		"）", " ",
-		"(", " ",
-		")", " ",
-	)
-)
 
 func compactMusicPrompt(prompt string) string {
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		return ""
 	}
-	preserveLayout := promptContainsExplicitLyrics(prompt)
-	if preserveLayout {
+	if promptContainsExplicitLyrics(prompt) {
 		prompt = strings.ReplaceAll(prompt, "\r\n", "\n")
 		prompt = strings.ReplaceAll(prompt, "\r", "\n")
-	} else {
-		prompt = strings.Join(strings.Fields(prompt), " ")
-	}
-	prompt = promptDistractionReplacer.Replace(prompt)
-	if preserveLayout {
 		lines := strings.Split(prompt, "\n")
 		out := make([]string, 0, len(lines))
 		blank := false
@@ -801,17 +735,9 @@ func compactMusicPrompt(prompt string) string {
 			out = append(out, line)
 			blank = false
 		}
-		prompt = strings.TrimSpace(strings.Join(out, "\n"))
-	} else {
-		prompt = promptPunctuationReplacer.Replace(prompt)
-		prompt = strings.Trim(prompt, " \t\r\n,，;；。.!！:：-—")
-		prompt = strings.Join(strings.Fields(prompt), " ")
+		return strings.TrimSpace(strings.Join(out, "\n"))
 	}
-	prompt = strings.Trim(prompt, " \t\r\n,，;；。.!！:：-—")
-	for strings.Contains(prompt, "音乐音乐") {
-		prompt = strings.ReplaceAll(prompt, "音乐音乐", "音乐")
-	}
-	return prompt
+	return collapsePromptWhitespace(prompt)
 }
 
 func promptContainsExplicitLyrics(prompt string) bool {
@@ -822,19 +748,6 @@ func promptContainsExplicitLyrics(prompt string) bool {
 	for _, marker := range []string{
 		"[verse]", "[chorus]", "[bridge]", "[intro]", "[outro]", "[pre-chorus]",
 		"[主歌]", "[副歌]", "[导歌]", "[桥段]", "[前奏]", "[尾奏]",
-	} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-func promptHasMusicIntent(prompt string) bool {
-	lower := strings.ToLower(prompt)
-	for _, marker := range []string{
-		"音乐", "歌曲", "歌", "曲", "旋律", "副歌", "歌词", "人声", "纯音乐", "器乐", "节拍", "电音", "流行", "摇滚", "爵士", "民谣", "说唱", "嘻哈", "lo-fi", "lofi", "bpm",
-		"music", "song", "track", "melody", "chorus", "lyrics", "vocal", "instrumental", "beat", "pop", "rock", "jazz", "hip hop", "electro", "electropop",
 	} {
 		if strings.Contains(lower, marker) {
 			return true
@@ -862,7 +775,11 @@ func (c *FlowMusicClient) StreamMessagesWithEvents(ctx context.Context, account 
 		return result, err
 	}
 	c.applyFlowHeaders(req, &account)
-	resp, err := c.getStreamHTTPClient(account.ProxyURL).Do(req)
+	streamClient, err := c.getStreamHTTPClientForAccount(account.ID, account.ProxyURL)
+	if err != nil {
+		return result, err
+	}
+	resp, err := streamClient.Do(req)
 	if err != nil {
 		return result, err
 	}
@@ -1253,54 +1170,83 @@ func mediaValueURL(value any, aliases ...string) string {
 }
 
 func (c *FlowMusicClient) getHTTPClient(proxyURL string) *http.Client {
+	client, err := c.getHTTPClientForAccount(0, proxyURL)
+	if err != nil {
+		return &http.Client{Timeout: c.cfg.UpstreamTimeout, Transport: errorRoundTripper{err: err}}
+	}
+	return client
+}
+
+func (c *FlowMusicClient) getHTTPClientForAccount(accountID int64, proxyURL string) (*http.Client, error) {
 	proxyURL = strings.TrimSpace(proxyURL)
+	if _, err := ParseAndValidateProxyURL(proxyURL, c.cfg.StrictProxy); err != nil {
+		return nil, err
+	}
+	key := httpClientKey{accountID: accountID, proxyURL: proxyURL}
 	c.mu.RLock()
-	if client, ok := c.httpClients[proxyURL]; ok {
+	if client, ok := c.httpClients[key]; ok {
 		c.mu.RUnlock()
-		return client
+		return client, nil
 	}
 	c.mu.RUnlock()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.httpClients == nil {
-		c.httpClients = make(map[string]*http.Client)
+		c.httpClients = make(map[httpClientKey]*http.Client)
 	}
-	if client, ok := c.httpClients[proxyURL]; ok {
-		return client
+	if client, ok := c.httpClients[key]; ok {
+		return client, nil
 	}
-	transport := newPooledTransport(c.cfg, proxyURL)
+	transport, err := newPooledTransport(c.cfg, proxyURL)
+	if err != nil {
+		return nil, err
+	}
 	client := &http.Client{
 		Timeout:   c.cfg.UpstreamTimeout,
 		Transport: transport,
 	}
-	c.httpClients[proxyURL] = client
+	c.httpClients[key] = client
 	if c.streamClients == nil {
-		c.streamClients = make(map[string]*http.Client)
+		c.streamClients = make(map[httpClientKey]*http.Client)
 	}
-	c.streamClients[proxyURL] = &http.Client{
+	c.streamClients[key] = &http.Client{
 		Timeout:   0,
 		Transport: transport,
 	}
-	return client
+	return client, nil
 }
 
-func (c *FlowMusicClient) getStreamHTTPClient(proxyURL string) *http.Client {
+func (c *FlowMusicClient) getStreamHTTPClientForAccount(accountID int64, proxyURL string) (*http.Client, error) {
 	proxyURL = strings.TrimSpace(proxyURL)
+	if _, err := ParseAndValidateProxyURL(proxyURL, c.cfg.StrictProxy); err != nil {
+		return nil, err
+	}
+	key := httpClientKey{accountID: accountID, proxyURL: proxyURL}
 	c.mu.RLock()
-	if client, ok := c.streamClients[proxyURL]; ok {
+	if client, ok := c.streamClients[key]; ok {
 		c.mu.RUnlock()
-		return client
+		return client, nil
 	}
 	c.mu.RUnlock()
-	_ = c.getHTTPClient(proxyURL)
+	if _, err := c.getHTTPClientForAccount(accountID, proxyURL); err != nil {
+		return nil, err
+	}
 	c.mu.RLock()
-	client := c.streamClients[proxyURL]
+	client := c.streamClients[key]
 	c.mu.RUnlock()
-	return client
+	return client, nil
 }
 
 func (c *FlowMusicClient) doJSON(ctx context.Context, proxyURL, method, url string, account *domain.Account, body any, out any, mutate func(*http.Request)) error {
+	var accountID int64
+	if account != nil {
+		accountID = account.ID
+	}
+	return c.doJSONForAccount(ctx, accountID, proxyURL, method, url, account, body, out, mutate)
+}
+
+func (c *FlowMusicClient) doJSONForAccount(ctx context.Context, accountID int64, proxyURL, method, url string, account *domain.Account, body any, out any, mutate func(*http.Request)) error {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -1322,7 +1268,11 @@ func (c *FlowMusicClient) doJSON(ctx context.Context, proxyURL, method, url stri
 	if mutate != nil {
 		mutate(req)
 	}
-	resp, err := c.getHTTPClient(proxyURL).Do(req)
+	httpClient, err := c.getHTTPClientForAccount(accountID, proxyURL)
+	if err != nil {
+		return err
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -1352,20 +1302,20 @@ func (c *FlowMusicClient) applyFlowHeaders(req *http.Request, account *domain.Ac
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Origin", c.cfg.FlowMusicBaseURL)
 	req.Header.Set("Referer", c.cfg.FlowMusicBaseURL+"/")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome Safari")
+	req.Header.Set("User-Agent", defaultChromeUserAgent)
 	if account == nil {
 		return
 	}
-	// FlowMusic API validates the Supabase JWT (access_token in the cookie).
-	// Use Supabase JWT from cookie when available, fall back to FlowBearer/AT.
-	bearer := extractSupabaseJWT(account.Cookies)
+	// Prefer explicit AT / FlowBearer over stale Cookies JWT.
+	bearer := normalizeBearerToken(firstNonEmpty(account.AT, account.FlowBearer))
 	if bearer == "" {
-		bearer = normalizeBearerToken(firstNonEmpty(account.AT, account.FlowBearer))
+		bearer = extractSupabaseJWT(account.Cookies)
 	}
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	if cookie := strings.TrimSpace(account.Cookies); cookie != "" {
+	// Never embed refresh_token or provider_refresh_token in outbound Cookie headers.
+	if cookie := sanitizeOutboundCookie(account.Cookies); cookie != "" {
 		req.Header.Set("Cookie", cookie)
 	}
 }
@@ -1393,7 +1343,7 @@ func extractSupabaseJWT(cookieValue string) string {
 	return token
 }
 
-func parseSupabaseJWTFromCookie(cookieValue string) string {
+func parseSupabaseSessionFromCookie(cookieValue string) map[string]any {
 	const prefix = "sb-sb-auth-token."
 	var chunks [8]string
 	maxIdx := -1
@@ -1434,7 +1384,7 @@ func parseSupabaseJWTFromCookie(cookieValue string) string {
 		}
 	}
 	if maxIdx < 0 {
-		return ""
+		return nil
 	}
 	var b strings.Builder
 	for i := 0; i <= maxIdx; i++ {
@@ -1451,22 +1401,118 @@ func parseSupabaseJWTFromCookie(cookieValue string) string {
 	}
 	full := strings.TrimPrefix(b.String(), "base64-")
 	if full == "" {
-		return ""
+		return nil
 	}
 	if pad := (4 - len(full)%4) % 4; pad > 0 {
 		full += strings.Repeat("=", pad)
 	}
 	data, err := base64.StdEncoding.DecodeString(full)
 	if err != nil {
-		return ""
+		return nil
 	}
-	var session struct {
-		AccessToken string `json:"access_token"`
-	}
+	var session map[string]any
 	if err := json.Unmarshal(data, &session); err != nil {
+		return nil
+	}
+	return session
+}
+
+func parseSupabaseJWTFromCookie(cookieValue string) string {
+	session := parseSupabaseSessionFromCookie(cookieValue)
+	if session == nil {
 		return ""
 	}
-	return session.AccessToken
+	return getString(session, "access_token")
+}
+
+func extractRefreshTokenFromCookie(cookieValue string) string {
+	session := parseSupabaseSessionFromCookie(cookieValue)
+	if session == nil {
+		return ""
+	}
+	return getString(session, "refresh_token")
+}
+
+// sanitizeOutboundCookie removes refresh_token and provider_refresh_token from
+// sb-sb-auth-token.* cookies so single-use refresh tokens are never transmitted
+// on outbound FlowMusic API requests.
+func sanitizeOutboundCookie(cookieValue string) string {
+	cookieValue = strings.TrimSpace(cookieValue)
+	if cookieValue == "" {
+		return ""
+	}
+	if !strings.Contains(cookieValue, "sb-sb-auth-token.") {
+		return cookieValue
+	}
+	session := parseSupabaseSessionFromCookie(cookieValue)
+	otherParts := make([]string, 0)
+	for _, rawPart := range strings.Split(cookieValue, ";") {
+		part := strings.TrimSpace(rawPart)
+		if part == "" || strings.HasPrefix(part, "sb-sb-auth-token.") {
+			continue
+		}
+		otherParts = append(otherParts, part)
+	}
+	if session != nil {
+		delete(session, "refresh_token")
+		delete(session, "provider_refresh_token")
+		if sanitized := buildSupabaseAuthCookie(session, nil); sanitized != "" {
+			otherParts = append(otherParts, sanitized)
+		}
+	}
+	return strings.Join(otherParts, "; ")
+}
+
+func extractJWTExpiry(jwt string) *time.Time {
+	parts := strings.SplitN(strings.TrimSpace(jwt), ".", 3)
+	if len(parts) < 2 {
+		return nil
+	}
+	raw := parts[1]
+	data, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(raw, "="))
+	if err != nil {
+		pad := (4 - len(raw)%4) % 4
+		data, err = base64.StdEncoding.DecodeString(raw + strings.Repeat("=", pad))
+		if err != nil {
+			return nil
+		}
+	}
+	var claims struct {
+		Exp int64 `json:"exp"`
+	}
+	if err := json.Unmarshal(data, &claims); err != nil || claims.Exp <= 0 {
+		return nil
+	}
+	t := time.Unix(claims.Exp, 0).UTC()
+	return &t
+}
+
+// isAuthRejection returns true ONLY when Supabase returns a permanent refresh-token
+// rejection (HTTP 400 or 401 with JSON containing invalid_grant, refresh_token_not_found,
+// or refresh_token_already_used). Cloudflare HTML 403, 408, 429, and 5xx MUST return false.
+func isAuthRejection(statusCode int, body string) bool {
+	if statusCode != http.StatusBadRequest && statusCode != http.StatusUnauthorized {
+		return false
+	}
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return false
+	}
+	fields := []string{
+		getString(payload, "error"),
+		getString(payload, "error_code"),
+		getString(payload, "error_description"),
+		getString(payload, "msg"),
+		getString(payload, "message"),
+	}
+	joined := strings.ToLower(strings.Join(fields, " "))
+	return strings.Contains(joined, "invalid_grant") ||
+		strings.Contains(joined, "refresh_token_not_found") ||
+		strings.Contains(joined, "refresh_token_already_used")
 }
 
 

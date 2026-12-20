@@ -60,6 +60,7 @@ func TestServerProcessSQLiteSmoke(t *testing.T) {
 		"FLOWMUSIC_SUPABASE_BASE_URL="+supabaseServer.URL,
 		"FLOWMUSIC_SUPABASE_ANON_KEY=smoke-anon-key",
 		"FLOWMUSIC_DISABLE_WORKERS=true",
+		"FLOWMUSIC_STRICT_PROXY=false",
 		"FLOWMUSIC_UPSTREAM_TIMEOUT_SECONDS=1",
 		"FLOWMUSIC_GENERATION_TIMEOUT_SECONDS=1",
 	)
@@ -138,7 +139,20 @@ func TestServerProcessSQLiteSmoke(t *testing.T) {
 	if !cachePayload.Success || !strings.HasPrefix(cachePayload.Media.URL, "/tmp/") {
 		t.Fatalf("unexpected cache test payload: %s", cacheResp.Body)
 	}
-	assertSmokeGET(t, client, baseURL+cachePayload.Media.URL, http.StatusOK)
+	assertSmokeGET(t, client, baseURL+cachePayload.Media.URL, http.StatusUnauthorized)
+	mediaReq, err := http.NewRequest(http.MethodGet, baseURL+cachePayload.Media.URL, nil)
+	if err != nil {
+		t.Fatalf("new media request: %v", err)
+	}
+	mediaReq.Header.Set("Authorization", "Bearer "+apiKey)
+	mediaResp, err := client.Do(mediaReq)
+	if err != nil {
+		t.Fatalf("GET %s error = %v", cachePayload.Media.URL, err)
+	}
+	_ = mediaResp.Body.Close()
+	if mediaResp.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated GET %s status = %d, want 200", cachePayload.Media.URL, mediaResp.StatusCode)
+	}
 
 	audioResp := smokeJSONRequest(t, client, http.MethodPost, baseURL+"/v1/audio/speech", apiKey, map[string]any{
 		"model": "lyria",
@@ -219,7 +233,13 @@ func TestServerProcessSQLiteSmoke(t *testing.T) {
 	if len(chatPayload.FlowMusic.Clips) != 1 || !strings.HasPrefix(chatPayload.FlowMusic.Clips[0].Audio.URL, "/tmp/") || chatPayload.FlowMusic.Clips[0].Audio.OriginalURL != mediaServer.URL+"/song.mp3" {
 		t.Fatalf("unexpected cached FlowMusic payload: %s", chatResp.Body)
 	}
-	assertSmokeGET(t, client, baseURL+chatPayload.FlowMusic.Clips[0].Audio.URL, http.StatusOK)
+	assertSmokeGET(t, client, baseURL+chatPayload.FlowMusic.Clips[0].Audio.URL, http.StatusUnauthorized)
+	authMediaReq, err := http.NewRequest(http.MethodGet, baseURL+chatPayload.FlowMusic.Clips[0].Audio.URL, nil)
+	if err != nil {
+		t.Fatalf("new authenticated media GET: %v", err)
+	}
+	authMediaReq.Header.Set("Authorization", "Bearer "+apiKey)
+	doSmokeRequest(t, client, authMediaReq, http.StatusOK)
 	if !flowState.sawConversation.Load() || !flowState.sawBearer.Load() {
 		t.Fatalf("mock FlowMusic did not observe expected conversation or bearer: sawConversation=%v sawBearer=%v", flowState.sawConversation.Load(), flowState.sawBearer.Load())
 	}
@@ -273,8 +293,8 @@ func TestServerProcessSQLiteSmoke(t *testing.T) {
 	if refreshChatPayload.FlowMusic.AccountID == 0 || len(refreshChatPayload.FlowMusic.Clips) != 1 || !strings.HasPrefix(refreshChatPayload.FlowMusic.Clips[0].Audio.URL, "/tmp/") {
 		t.Fatalf("unexpected refresh-token generation payload: %s", refreshChatResp.Body)
 	}
-	if !flowState.sawGoogleSave.Load() || !flowState.sawRefreshedBearer.Load() {
-		t.Fatalf("mock FlowMusic did not observe refresh flow: sawGoogleSave=%v sawRefreshedBearer=%v", flowState.sawGoogleSave.Load(), flowState.sawRefreshedBearer.Load())
+	if flowState.sawGoogleSave.Load() || !flowState.sawRefreshedBearer.Load() {
+		t.Fatalf("mock FlowMusic did not observe direct Supabase JWT refresh flow: sawGoogleSave=%v sawRefreshedBearer=%v", flowState.sawGoogleSave.Load(), flowState.sawRefreshedBearer.Load())
 	}
 
 	disableRefreshResp := smokeJSONRequest(t, client, http.MethodPost, fmt.Sprintf("%s/api/tokens/%d/disable", baseURL, createdRefreshToken.Token.ID), login.Token, map[string]any{})
@@ -627,7 +647,7 @@ func newSmokeFlowMusicServer(t *testing.T, mediaBaseURL string) (*httptest.Serve
 						"access_token": "refreshed-flow-bearer",
 					},
 				})
-			case req.AccessToken == "direct-provider-token" && req.RefreshToken == "direct-provider-refresh" && req.Platform == "web":
+			case req.AccessToken == "direct-provider-token" && req.RefreshToken == "" && req.Platform == "web":
 				state.sawDirectProviderSave.Store(true)
 				writeSmokeJSON(w, map[string]any{
 					"data": map[string]any{
@@ -713,6 +733,7 @@ func newSmokeSupabaseServer(t *testing.T) *httptest.Server {
 			return
 		}
 		writeSmokeJSON(w, map[string]any{
+			"access_token":           "refreshed-flow-bearer",
 			"refresh_token":          "new-refresh-token",
 			"provider_token":         "google-provider-token",
 			"provider_refresh_token": "google-provider-refresh",

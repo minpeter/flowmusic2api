@@ -161,7 +161,10 @@ func TestGuestTrialRootAndPublicEndpoint(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(staticDir, "guest.html"), []byte("guest trial page"), 0o644); err != nil {
 		t.Fatalf("WriteFile(guest.html) error = %v", err)
 	}
-	rig := newHTTPTestRig(t, func(cfg *config.Config) { cfg.StaticDir = staticDir })
+	rig := newHTTPTestRig(t, func(cfg *config.Config) {
+		cfg.StaticDir = staticDir
+		cfg.EnableGuest = true
+	})
 	ts := rig.Server
 	t.Cleanup(ts.Close)
 
@@ -455,7 +458,7 @@ func TestTokenCookieJSONForcesRefreshTokenMode(t *testing.T) {
 	if created.Token.ProtocolMode != "refresh_token" ||
 		created.Token.ST != "cookie-create-refresh" ||
 		created.Token.ProviderToken != "cookie-create-provider" ||
-		created.Token.ProviderRefreshToken != "cookie-create-provider-refresh" ||
+		created.Token.ProviderRefreshToken != "" ||
 		!strings.Contains(created.Token.GoogleCookies, "sb-sb-auth-token.0=") {
 		t.Fatalf("cookie create should switch to refresh_token and extract credentials: %+v", created.Token)
 	}
@@ -488,7 +491,7 @@ func TestTokenCookieJSONForcesRefreshTokenMode(t *testing.T) {
 	if updated.Token.ProtocolMode != "refresh_token" ||
 		updated.Token.ST != "cookie-update-refresh" ||
 		updated.Token.ProviderToken != "cookie-update-provider" ||
-		updated.Token.ProviderRefreshToken != "cookie-update-provider-refresh" ||
+		updated.Token.ProviderRefreshToken != "" ||
 		!strings.Contains(updated.Token.GoogleCookies, "sb-sb-auth-token.0=") {
 		t.Fatalf("cookie update should switch to refresh_token and extract credentials: %+v", updated.Token)
 	}
@@ -1675,11 +1678,11 @@ func TestSTToATAppliesProxyConfig(t *testing.T) {
 		AccessToken string `json:"access_token"`
 	}
 	decodeResponse(t, resp, &result)
-	if !result.Success || result.AccessToken != "flow-bearer-through-proxy" {
+	if !result.Success || result.AccessToken != "supabase-access" {
 		t.Fatalf("unexpected ST to AT response: %+v", result)
 	}
-	if !seen["supabase.test/auth/v1/token"] || !seen["flowmusic.test/__api/auth/google/save"] {
-		t.Fatalf("expected Supabase and FlowMusic calls through proxy, saw %+v", seen)
+	if !seen["supabase.test/auth/v1/token"] || seen["flowmusic.test/__api/auth/google/save"] {
+		t.Fatalf("expected Supabase call through proxy without SaveGoogle, saw %+v", seen)
 	}
 }
 
@@ -1764,7 +1767,7 @@ func TestTokenTestRefreshesMissingBearerBeforeBilling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAccount() error = %v", err)
 	}
-	if stored.FlowBearer != "fresh-flow-bearer" || stored.RefreshToken != "fresh-refresh-token" {
+	if stored.FlowBearer != "supabase-access" || stored.RefreshToken != "fresh-refresh-token" {
 		t.Fatalf("token test did not persist refreshed bearer: %+v", stored)
 	}
 }
@@ -2009,7 +2012,20 @@ func TestCacheTestEndpointLocalMediaURLIsServed(t *testing.T) {
 	if !result.Success || result.Mode != "local" || !strings.HasPrefix(result.Media.URL, "/tmp/.flowmusic2api-healthcheck-") {
 		t.Fatalf("unexpected local cache test response: %+v", result)
 	}
-	mediaResp, err := http.Get(ts.URL + result.Media.URL)
+	unauthResp, err := http.Get(ts.URL + result.Media.URL)
+	if err != nil {
+		t.Fatalf("GET unauthenticated local healthcheck media error = %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /tmp/ status = %d, want 401", unauthResp.StatusCode)
+	}
+	mediaReq, err := http.NewRequest(http.MethodGet, ts.URL+result.Media.URL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest(local healthcheck media) error = %v", err)
+	}
+	mediaReq.Header.Set("Authorization", "Bearer test-api-key")
+	mediaResp, err := http.DefaultClient.Do(mediaReq)
 	if err != nil {
 		t.Fatalf("GET local healthcheck media error = %v", err)
 	}
@@ -2020,6 +2036,9 @@ func TestCacheTestEndpointLocalMediaURLIsServed(t *testing.T) {
 	}
 	if mediaResp.StatusCode != http.StatusOK || !strings.Contains(string(body), "flowmusic2api cache healthcheck") {
 		t.Fatalf("unexpected local healthcheck media response: status=%d body=%q", mediaResp.StatusCode, string(body))
+	}
+	if csp := mediaResp.Header.Get("Content-Security-Policy"); csp != "sandbox" {
+		t.Fatalf("local media CSP = %q, want sandbox", csp)
 	}
 }
 
@@ -2347,7 +2366,7 @@ func TestImportSupabaseSessionDoesNotStoreSupabaseAccessTokenAsFlowBearer(t *tes
 		token.ST != "supabase-refresh-token" ||
 		token.AT != "" ||
 		token.ProviderToken != "google-provider-token" ||
-		token.ProviderRefreshToken != "google-provider-refresh-token" ||
+		token.ProviderRefreshToken != "" ||
 		token.ProtocolMode != "refresh_token" {
 		t.Fatalf("unexpected imported Supabase session token: %+v", token)
 	}
@@ -2412,7 +2431,7 @@ func TestImportTokensAcceptsFlowMusicBrowserCookieExport(t *testing.T) {
 		token.ST != "cookie-refresh-token" ||
 		token.AT != "" ||
 		token.ProviderToken != "cookie-provider-token" ||
-		token.ProviderRefreshToken != "cookie-provider-refresh-token" ||
+		token.ProviderRefreshToken != "" ||
 		token.ProtocolMode != "refresh_token" {
 		t.Fatalf("unexpected imported cookie token: %+v", token)
 	}
@@ -2444,7 +2463,7 @@ func TestImportTokenObjectCookieJSONForcesRefreshTokenMode(t *testing.T) {
 	if token.ST != "cookie-object-refresh" ||
 		token.AT != "" ||
 		token.ProviderToken != "cookie-object-provider" ||
-		token.ProviderRefreshToken != "cookie-object-provider-refresh" ||
+		token.ProviderRefreshToken != "" ||
 		token.ProtocolMode != "refresh_token" ||
 		!strings.Contains(token.GoogleCookies, "sb-sb-auth-token.0=") {
 		t.Fatalf("cookie object import should switch to refresh_token and extract credentials: %+v", token)
@@ -2478,7 +2497,10 @@ func TestImportTokensRejectsBrokenFlowMusicBrowserCookieExport(t *testing.T) {
 }
 
 func TestImportTokensClearFieldsClearsSelectedCredentials(t *testing.T) {
-	ts := newHTTPTestServer(t)
+	rig := newHTTPTestRig(t, func(cfg *config.Config) {
+		cfg.PersistProviderRefreshToken = true
+	})
+	ts := rig.Server
 	t.Cleanup(ts.Close)
 
 	loginResp := doJSONRequest(t, http.MethodPost, ts.URL+"/api/login", "", map[string]string{

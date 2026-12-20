@@ -109,7 +109,17 @@ func (s *Store) ensureInitialAccount(ctx context.Context) error {
 	if err != nil || !ok {
 		return err
 	}
-	_, _, err = s.UpsertAccount(ctx, account)
+	// Initial credentials are a bootstrap seed only, never authoritative after
+	// token rotation. Refusing to overwrite an existing DB account prevents a
+	// restart from restoring an already-consumed single-use refresh token.
+	existing, err := s.GetAccountByEmail(ctx, account.Email)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if existing != nil {
+		return nil
+	}
+	_, err = s.CreateAccount(ctx, account)
 	return err
 }
 

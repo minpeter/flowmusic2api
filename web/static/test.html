@@ -891,7 +891,27 @@ function saveApiKey() {
 
 function normUrl(u) {
   u = String(u || '').trim();
-  return u.startsWith('/tmp/') ? location.origin + u : u;
+  if (!u) return '';
+  if (u.startsWith('/tmp/')) return location.origin + u;
+  try {
+    const parsed = new URL(u, location.origin);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href;
+    }
+  } catch (_) {}
+  return '';
+}
+
+function safeImageSrc(u) {
+  u = String(u || '').trim();
+  if (u.startsWith('data:image/svg+xml,')) return u;
+  return normUrl(u);
+}
+
+function safeAudioSrc(u) {
+  u = String(u || '').trim();
+  if (/^data:audio\/[a-z0-9.+-]+;base64,/i.test(u)) return u;
+  return normUrl(u);
 }
 
 function setGlobalStatus(text, state = 'ok') {
@@ -934,12 +954,28 @@ async function initKeyFromAdminIfAvailable() {
 }
 
 window.addEventListener('message', (ev) => {
+  if (ev.origin !== window.location.origin) return;
   if (ev.data && ev.data.type === 'FLOWMUSIC_SYNC_CONFIG' && ev.data.apiKey) {
     ST.apiKey = ev.data.apiKey;
     $('apiKeyInput').value = ev.data.apiKey;
     localStorage.setItem('flowmusic_studio_key', ev.data.apiKey);
     loadModels(false);
   }
+});
+
+document.addEventListener('click', (ev) => {
+  const el = ev.target.closest('[data-action]');
+  if (!el) return;
+  const action = el.dataset.action;
+  if (action === 'pick-model') pickModel(el.dataset.modelId || '');
+  else if (action === 'lightbox') {
+    const src = safeImageSrc(el.dataset.src || '');
+    if (src) openLightbox(src);
+  } else if (action === 'play-track') playTrackById(el.dataset.trackId || '');
+  else if (action === 'edit-track') sendClipToEdit(el.dataset.trackId || '', el.dataset.editMode || 'extend');
+  else if (action === 'stems-track') sendClipToStems(el.dataset.trackId || '');
+  else if (action === 'video-track') sendClipToVideo(el.dataset.trackId || '');
+  else if (action === 'detail-track') openTrackSheet(el.dataset.trackId || '');
 });
 
 /* Models */
@@ -966,7 +1002,7 @@ async function loadModels(showToast = false) {
 function renderModelSelectors() {
   $('composeModelCards').innerHTML = ST.models.map((m) => {
     const badge = m.id.startsWith('lyria-4') ? '<span class="tag accent">NEW</span>' : '';
-    return `<button type="button" class="m-card ${m.id === ST.selectedModel ? 'on' : ''}" onclick="pickModel('${esc(m.id)}')"><div class="m-id"><span>${esc(m.id)}</span>${badge}</div><div class="m-desc">${esc(m.description || m.name || '')}</div></button>`;
+    return `<button type="button" class="m-card ${m.id === ST.selectedModel ? 'on' : ''}" data-action="pick-model" data-model-id="${esc(m.id)}"><div class="m-id"><span>${esc(m.id)}</span>${badge}</div><div class="m-desc">${esc(m.description || m.name || '')}</div></button>`;
   }).join('');
   $('bModel').innerHTML = ST.models.map((m) => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('');
   const cur = ST.models.find((m) => m.id === ST.selectedModel) || {};
@@ -1046,21 +1082,25 @@ function renderClipCards(elId, list) {
   }
   el.innerHTML = list.map((t) => {
     const dur = t.duration ? (Number(t.duration).toFixed(1) + 's') : '--';
-    const thumb = t.image || "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 60'%3E%3Crect width='60' height='60' fill='%23E2E8F0'/%3E%3Ctext x='50%25' y='54%25' text-anchor='middle' fill='%2364748B' font-size='16'%3E%E2%99%AB%3C/text%3E%3C/svg%3E";
+    const fallbackThumb = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 60'%3E%3Crect width='60' height='60' fill='%23E2E8F0'/%3E%3Ctext x='50%25' y='54%25' text-anchor='middle' fill='%2364748B' font-size='16'%3E%E2%99%AB%3C/text%3E%3C/svg%3E";
+    const safeImg = safeImageSrc(t.image);
+    const thumb = safeImg || fallbackThumb;
+    const safeAudio = normUrl(t.audio);
+    const safeWav = normUrl(t.wav);
     const playing = ST.currentTrack && ST.currentTrack.id === t.id;
     return `<div class="clip-card ${playing ? 'playing' : ''}">
-      <img class="clip-thumb" src="${esc(thumb)}" alt="" onclick="${t.image ? `openLightbox('${esc(t.image)}')` : ''}">
+      <img class="clip-thumb" src="${esc(thumb)}" alt="" ${safeImg ? `data-action="lightbox" data-src="${esc(safeImg)}"` : ''}>
       <div class="clip-meta">
         <div class="clip-title">${esc(t.title)}</div>
         <div class="clip-sub"><span>ID: ${esc(t.id)}</span><span>时长: ${esc(dur)}</span><span>${esc(t.model || '')}</span></div>
         <div class="clip-actions">
-          <button class="btn btn-primary btn-xs" onclick="playTrackById('${esc(t.id)}')">试听</button>
-          <button class="btn btn-xs" onclick="sendClipToEdit('${esc(t.id)}','extend')">续写/编辑</button>
-          <button class="btn btn-xs" onclick="sendClipToStems('${esc(t.id)}')">提取分轨</button>
-          <button class="btn btn-xs" onclick="sendClipToVideo('${esc(t.id)}')">制作 MV</button>
-          ${t.audio ? `<a class="btn btn-xs" href="${esc(t.audio)}" target="_blank" download>音频</a>` : ''}
-          ${t.wav ? `<a class="btn btn-xs" href="${esc(t.wav)}" target="_blank" download>WAV</a>` : ''}
-          <button class="btn btn-xs" onclick="openTrackSheet('${esc(t.id)}')">详情</button>
+          <button class="btn btn-primary btn-xs" data-action="play-track" data-track-id="${esc(t.id)}">试听</button>
+          <button class="btn btn-xs" data-action="edit-track" data-track-id="${esc(t.id)}" data-edit-mode="extend">续写/编辑</button>
+          <button class="btn btn-xs" data-action="stems-track" data-track-id="${esc(t.id)}">提取分轨</button>
+          <button class="btn btn-xs" data-action="video-track" data-track-id="${esc(t.id)}">制作 MV</button>
+          ${safeAudio ? `<a class="btn btn-xs" href="${esc(safeAudio)}" target="_blank" rel="noopener noreferrer" download>音频</a>` : ''}
+          ${safeWav ? `<a class="btn btn-xs" href="${esc(safeWav)}" target="_blank" rel="noopener noreferrer" download>WAV</a>` : ''}
+          <button class="btn btn-xs" data-action="detail-track" data-track-id="${esc(t.id)}">详情</button>
         </div>
       </div>
     </div>`;
@@ -1345,7 +1385,8 @@ async function runSplitStems() {
     }
     $('stemControls').classList.remove('hidden');
     $('stemList').innerHTML = stems.map((s, idx) => {
-      const src = s.url ? normUrl(s.url) : (s.base64 ? `data:${s.content_type || 'audio/mp4'};base64,${s.base64}` : '');
+      const safeMime = /^audio\/[a-z0-9.+-]+$/i.test(String(s.content_type || '')) ? s.content_type : 'audio/mp4';
+      const src = s.url ? normUrl(s.url) : (s.base64 ? safeAudioSrc(`data:${safeMime};base64,${s.base64}`) : '');
       const a = new Audio(src);
       a.preload = 'auto';
       ST.stemAudios.push({ name: s.name, audio: a, muted: false });
@@ -1434,8 +1475,8 @@ async function runGenCover() {
     const imgId = d.image_id || d.data?.[0]?.image_id || '';
     if (imgId) { $('vImageId').value = imgId; $('cImageId').value = imgId; }
     $('vCoverResult').innerHTML = `<div style="display:flex;gap:12px;align-items:center;border:1px solid var(--line);border-radius:10px;padding:10px;background:var(--surface-subtle)">
-      <img src="${esc(url)}" style="width:92px;height:92px;border-radius:8px;object-fit:cover;cursor:zoom-in" onclick="openLightbox('${esc(url)}')">
-      <div style="min-width:0;flex:1"><div style="font-weight:600">封面生成成功</div><div style="font-family:var(--mono);font-size:11px;color:var(--text-3);margin:4px 0">image_id: ${esc(imgId || '-')}</div><a class="btn btn-xs" href="${esc(url)}" target="_blank">打开原图</a></div>
+      ${url ? `<img src="${esc(url)}" style="width:92px;height:92px;border-radius:8px;object-fit:cover;cursor:zoom-in" data-action="lightbox" data-src="${esc(url)}">` : ''}
+      <div style="min-width:0;flex:1"><div style="font-weight:600">封面生成成功</div><div style="font-family:var(--mono);font-size:11px;color:var(--text-3);margin:4px 0">image_id: ${esc(imgId || '-')}</div>${url ? `<a class="btn btn-xs" href="${esc(url)}" target="_blank" rel="noopener noreferrer">打开原图</a>` : ''}</div>
     </div>`;
     toast('封面已生成并自动填入 Image ID', 'ok');
   } catch (e) { toast(e.message, 'err'); } finally { $('btnGenCover').disabled = false; }
@@ -1798,10 +1839,11 @@ function deckQuickAction(act) {
 function openTrackSheet(id) {
   const t = ST.tracks.find((x) => x.id === id);
   if (!t) return;
+  const safeImg = safeImageSrc(t.image);
   $('shTitle').textContent = t.title;
   $('shSub').textContent = t.id;
   $('shBody').innerHTML = `
-    ${t.image ? `<img src="${esc(t.image)}" style="width:100%;max-height:220px;object-fit:cover;border-radius:10px;cursor:zoom-in" onclick="openLightbox('${esc(t.image)}')">` : ''}
+    ${safeImg ? `<img src="${esc(safeImg)}" style="width:100%;max-height:220px;object-fit:cover;border-radius:10px;cursor:zoom-in" data-action="lightbox" data-src="${esc(safeImg)}">` : ''}
     <div><div style="font-size:12px;font-weight:600;color:var(--text-2);margin-bottom:5px">Sound Prompt</div><div class="code-view">${esc(t.sound_prompt || '-')}</div></div>
     <div><div style="font-size:12px;font-weight:600;color:var(--text-2);margin-bottom:5px">Lyrics</div><div class="code-view">${esc(t.lyrics || '[Instrumental]')}</div></div>
     <div><div style="font-size:12px;font-weight:600;color:var(--text-2);margin-bottom:5px">Raw JSON</div><div class="code-view">${esc(JSON.stringify(t.raw || t, null, 2))}</div></div>

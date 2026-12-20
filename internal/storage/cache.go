@@ -56,6 +56,11 @@ const maxCacheBytes int64 = 1024 * 1024 * 1024
 const cacheHealthcheckContent = "flowmusic2api cache healthcheck\n"
 
 func NewCache(cfg config.Config, db *store.Store, httpClient *http.Client) *Cache {
+	if httpClient != nil && httpClient.CheckRedirect == nil {
+		cloned := *httpClient
+		cloned.CheckRedirect = mediaCheckRedirect
+		httpClient = &cloned
+	}
 	return &Cache{
 		cfg:          cfg,
 		store:        db,
@@ -65,18 +70,68 @@ func NewCache(cfg config.Config, db *store.Store, httpClient *http.Client) *Cach
 	}
 }
 
-func (c *Cache) getMediaHTTPClient(proxyURL string) *http.Client {
+type cacheErrorRoundTripper struct {
+	err error
+}
+
+func (e cacheErrorRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, e.err
+}
+
+func redactCacheProxy(raw string) string {
+	if parsed, err := url.Parse(strings.TrimSpace(raw)); err == nil && parsed.Host != "" {
+		if parsed.User != nil {
+			parsed.User = url.User("REDACTED")
+		}
+		return parsed.String()
+	}
+	if at := strings.LastIndex(raw, "@"); at >= 0 {
+		return "REDACTED@" + raw[at+1:]
+	}
+	return "<invalid-proxy>"
+}
+
+func parseCacheProxyURL(proxyURL string, strict bool) (*url.URL, error) {
 	proxyURL = strings.TrimSpace(proxyURL)
 	if proxyURL == "" {
-		if c.httpClient != nil {
-			return c.httpClient
+		if strict {
+			return nil, fmt.Errorf("strict proxy mode requires a configured proxy_url (refusing direct media egress)")
 		}
+		return nil, nil
+	}
+	parsed, err := url.Parse(proxyURL)
+	if err != nil {
+		reason := err.Error()
+		if ue, ok := err.(*url.Error); ok && ue.Err != nil {
+			reason = ue.Err.Error()
+		}
+		return nil, fmt.Errorf("invalid proxy_url (%s): %s", redactCacheProxy(proxyURL), reason)
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("unsupported proxy_url scheme %q", parsed.Scheme)
+	}
+	if strings.TrimSpace(parsed.Host) == "" {
+		return nil, fmt.Errorf("invalid proxy_url (%s): missing host", redactCacheProxy(proxyURL))
+	}
+	return parsed, nil
+}
+
+func (c *Cache) getMediaHTTPClient(proxyURL string) (*http.Client, error) {
+	proxyURL = strings.TrimSpace(proxyURL)
+	parsed, err := parseCacheProxyURL(proxyURL, c.cfg.StrictProxy)
+	if err != nil {
+		return nil, err
+	}
+	if proxyURL == "" && c.httpClient != nil {
+		return c.httpClient, nil
 	}
 	c.clientMu.RLock()
 	if c.proxyClients != nil {
 		if client, ok := c.proxyClients[proxyURL]; ok {
 			c.clientMu.RUnlock()
-			return client
+			return client, nil
 		}
 	}
 	c.clientMu.RUnlock()
@@ -87,11 +142,11 @@ func (c *Cache) getMediaHTTPClient(proxyURL string) *http.Client {
 		c.proxyClients = make(map[string]*http.Client)
 	}
 	if client, ok := c.proxyClients[proxyURL]; ok {
-		return client
+		return client, nil
 	}
-	client := newHTTPClient(c.cfg, proxyURL)
+	client := newHTTPClient(c.cfg, parsed)
 	c.proxyClients[proxyURL] = client
-	return client
+	return client, nil
 }
 
 func (c *Cache) CloseIdleConnections() {
@@ -111,6 +166,10 @@ func (c *Cache) CloseIdleConnections() {
 }
 
 func (c *Cache) CacheURL(ctx context.Context, sourceURL string) (domain.MediaRef, error) {
+	return c.CacheURLWithProxy(ctx, sourceURL, "")
+}
+
+func (c *Cache) CacheURLWithProxy(ctx context.Context, sourceURL, accountProxyURL string) (domain.MediaRef, error) {
 	sourceURL = strings.TrimSpace(sourceURL)
 	ref := domain.MediaRef{OriginalURL: sourceURL, URL: sourceURL}
 	if sourceURL == "" {
@@ -120,7 +179,8 @@ func (c *Cache) CacheURL(ctx context.Context, sourceURL string) (domain.MediaRef
 	if err != nil || cacheCfg == nil || !cacheCfg.Enabled {
 		return ref, err
 	}
-	sfKey := sourceURL + "|" + cacheCfg.StorageMode + "|" + cacheCfg.S3Endpoint + "|" + cacheCfg.S3Bucket + "|" + cacheCfg.S3Prefix + "|" + cacheCfg.BaseURL
+	proxyURL := c.resolveMediaProxyURL(ctx, accountProxyURL)
+	sfKey := sourceURL + "|" + proxyURL + "|" + cacheCfg.StorageMode + "|" + cacheCfg.S3Endpoint + "|" + cacheCfg.S3Bucket + "|" + cacheCfg.S3Prefix + "|" + cacheCfg.BaseURL
 	ch := c.sf.DoChan(sfKey, func() (any, error) {
 		opTimeout := c.cfg.UpstreamTimeout
 		if opTimeout <= 0 {
@@ -128,7 +188,7 @@ func (c *Cache) CacheURL(ctx context.Context, sourceURL string) (domain.MediaRef
 		}
 		opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), opTimeout)
 		defer cancel()
-		return c.cacheURLDirect(opCtx, cacheCfg, sourceURL)
+		return c.cacheURLDirect(opCtx, cacheCfg, sourceURL, proxyURL)
 	})
 	select {
 	case <-ctx.Done():
@@ -141,14 +201,31 @@ func (c *Cache) CacheURL(ctx context.Context, sourceURL string) (domain.MediaRef
 	}
 }
 
-func (c *Cache) cacheURLDirect(ctx context.Context, cacheCfg *domain.CacheConfig, sourceURL string) (domain.MediaRef, error) {
-	ref := domain.MediaRef{OriginalURL: sourceURL, URL: sourceURL}
-	client := c.httpClient
-	if proxyCfg, err := c.store.GetProxyConfig(ctx); err == nil && proxyCfg != nil && proxyCfg.MediaProxyEnabled && strings.TrimSpace(proxyCfg.MediaProxyURL) != "" {
-		client = c.getMediaHTTPClient(proxyCfg.MediaProxyURL)
+func (c *Cache) resolveMediaProxyURL(ctx context.Context, accountProxyURL string) string {
+	if c.store != nil {
+		if proxyCfg, err := c.store.GetProxyConfig(ctx); err == nil && proxyCfg != nil {
+			if proxyCfg.MediaProxyEnabled && strings.TrimSpace(proxyCfg.MediaProxyURL) != "" {
+				return strings.TrimSpace(proxyCfg.MediaProxyURL)
+			}
+			if p := strings.TrimSpace(accountProxyURL); p != "" {
+				return p
+			}
+			if proxyCfg.ProxyEnabled && strings.TrimSpace(proxyCfg.ProxyURL) != "" {
+				return strings.TrimSpace(proxyCfg.ProxyURL)
+			}
+		}
 	}
-	if client == nil {
-		client = c.getMediaHTTPClient("")
+	if p := strings.TrimSpace(accountProxyURL); p != "" {
+		return p
+	}
+	return strings.TrimSpace(c.cfg.DefaultProxyURL)
+}
+
+func (c *Cache) cacheURLDirect(ctx context.Context, cacheCfg *domain.CacheConfig, sourceURL, proxyURL string) (domain.MediaRef, error) {
+	ref := domain.MediaRef{OriginalURL: sourceURL, URL: sourceURL}
+	client, err := c.getMediaHTTPClient(proxyURL)
+	if err != nil {
+		return ref, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
 	if err != nil {
@@ -241,7 +318,14 @@ func (c *Cache) CacheBytes(ctx context.Context, keyHint, ext, contentType string
 	}
 	var cacheCfg *domain.CacheConfig
 	if c.store != nil {
-		cacheCfg, _ = c.store.GetCacheConfig(ctx)
+		var err error
+		cacheCfg, err = c.store.GetCacheConfig(ctx)
+		if err != nil {
+			return ref, err
+		}
+		if cacheCfg == nil || !cacheCfg.Enabled {
+			return ref, fmt.Errorf("media cache is disabled")
+		}
 	}
 	if cacheCfg == nil {
 		cacheCfg = &domain.CacheConfig{
@@ -473,12 +557,16 @@ func (c *Cache) s3Client(ctx context.Context, cacheCfg *domain.CacheConfig) (*mi
 	if existing, ok := c.s3Clients[key]; ok {
 		return existing, bucket, nil
 	}
+	mediaClient, err := c.getMediaHTTPClient(proxyURL)
+	if err != nil {
+		return nil, "", err
+	}
 	client, err := minio.New(endpointHost, &minio.Options{
 		Creds:        credentials.NewStaticV4(cacheCfg.S3AccessKey, cacheCfg.S3SecretKey, ""),
 		Secure:       secure,
 		Region:       cacheCfg.S3Region,
 		BucketLookup: bucketLookup(cacheCfg.S3ForcePathStyle),
-		Transport:    c.getMediaHTTPClient(proxyURL).Transport,
+		Transport:    mediaClient.Transport,
 	})
 	if err != nil {
 		return nil, "", err
@@ -517,7 +605,14 @@ func (c *Cache) effectiveS3ProxyURL(ctx context.Context) string {
 }
 
 func (c *Cache) s3Transport(ctx context.Context) http.RoundTripper {
-	return c.getMediaHTTPClient(c.effectiveS3ProxyURL(ctx)).Transport
+	client, err := c.getMediaHTTPClient(c.effectiveS3ProxyURL(ctx))
+	if err != nil {
+		return cacheErrorRoundTripper{err: err}
+	}
+	if client == nil || client.Transport == nil {
+		return cacheErrorRoundTripper{err: fmt.Errorf("media HTTP transport unavailable")}
+	}
+	return client.Transport
 }
 
 func normalizeS3Endpoint(endpoint string, fallbackSecure bool) (string, bool, error) {
@@ -551,26 +646,79 @@ func bucketLookup(forcePathStyle bool) minio.BucketLookupType {
 	return minio.BucketLookupAuto
 }
 
+var allowedMediaExtensions = map[string]struct{}{
+	".mp3":  {},
+	".m4a":  {},
+	".wav":  {},
+	".flac": {},
+	".ogg":  {},
+	".opus": {},
+	".aac":  {},
+	".webm": {},
+	".mp4":  {},
+	".mov":  {},
+	".avi":  {},
+	".jpg":  {},
+	".jpeg": {},
+	".png":  {},
+	".webp": {},
+	".gif":  {},
+	".bin":  {},
+}
+
+func isAllowedMediaExtension(ext string) bool {
+	_, ok := allowedMediaExtensions[strings.ToLower(strings.TrimSpace(ext))]
+	return ok
+}
+
 func extensionFromURL(rawURL, contentType string) string {
 	if parsed, err := url.Parse(rawURL); err == nil {
 		ext := strings.ToLower(path.Ext(parsed.Path))
-		if ext != "" && len(ext) <= 8 {
+		if isAllowedMediaExtension(ext) {
 			return ext
 		}
 	}
 	if mediaType, _, err := mime.ParseMediaType(contentType); err == nil {
-		if exts, err := mime.ExtensionsByType(mediaType); err == nil && len(exts) > 0 {
-			return exts[0]
-		}
 		switch mediaType {
 		case "audio/mpeg":
 			return ".mp3"
 		case "audio/mp4", "audio/x-m4a":
 			return ".m4a"
-		case "audio/wav", "audio/wave":
+		case "audio/wav", "audio/wave", "audio/x-wav":
 			return ".wav"
+		case "audio/flac":
+			return ".flac"
+		case "audio/ogg":
+			return ".ogg"
+		case "audio/opus":
+			return ".opus"
+		case "audio/aac":
+			return ".aac"
+		case "audio/webm":
+			return ".webm"
+		case "video/mp4":
+			return ".mp4"
+		case "video/webm":
+			return ".webm"
+		case "video/quicktime":
+			return ".mov"
 		case "video/x-msvideo", "video/avi", "video/msvideo":
 			return ".avi"
+		case "image/jpeg":
+			return ".jpg"
+		case "image/png":
+			return ".png"
+		case "image/webp":
+			return ".webp"
+		case "image/gif":
+			return ".gif"
+		}
+		if exts, err := mime.ExtensionsByType(mediaType); err == nil {
+			for _, candidate := range exts {
+				if isAllowedMediaExtension(candidate) {
+					return strings.ToLower(candidate)
+				}
+			}
 		}
 	}
 	return ".bin"
@@ -593,9 +741,8 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func newHTTPClient(cfg config.Config, proxyURL string) *http.Client {
+func newHTTPClient(cfg config.Config, parsedProxy *url.URL) *http.Client {
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -611,15 +758,48 @@ func newHTTPClient(cfg config.Config, proxyURL string) *http.Client {
 		},
 		ResponseHeaderTimeout: cfg.UpstreamTimeout,
 	}
-	if proxyURL = strings.TrimSpace(proxyURL); proxyURL != "" {
-		if parsed, err := url.Parse(proxyURL); err == nil {
-			transport.Proxy = http.ProxyURL(parsed)
-		}
+	if parsedProxy != nil {
+		transport.Proxy = http.ProxyURL(parsedProxy)
+	} else if !cfg.StrictProxy {
+		transport.Proxy = http.ProxyFromEnvironment
 	}
 	return &http.Client{
-		Timeout:   cfg.UpstreamTimeout,
-		Transport: transport,
+		Timeout:       cfg.UpstreamTimeout,
+		Transport:     transport,
+		CheckRedirect: mediaCheckRedirect,
 	}
+}
+
+func mediaCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return fmt.Errorf("media download stopped after 5 redirects")
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("media redirect to unsupported scheme %q blocked", req.URL.Scheme)
+	}
+	if len(via) > 0 && isPrivateOrLoopbackHost(req.URL.Hostname()) {
+		// Always block link-local/metadata redirects; only allow loopback->loopback for local httptest servers.
+		if ip := net.ParseIP(req.URL.Hostname()); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) {
+			return fmt.Errorf("media redirect to link-local/metadata host %q blocked", req.URL.Hostname())
+		}
+		if !isPrivateOrLoopbackHost(via[0].URL.Hostname()) {
+			return fmt.Errorf("media redirect to private/internal host %q blocked", req.URL.Hostname())
+		}
+	}
+	return nil
+}
+
+func isPrivateOrLoopbackHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
 }
 
 func CleanupLoop(ctx context.Context, dir string, maxAge time.Duration) {
@@ -657,10 +837,7 @@ func CleanupLoopWithStore(ctx context.Context, db *store.Store, dir string, fall
 		case <-ticker.C:
 			maxAge := fallbackMaxAge
 			if db != nil {
-				if cfg, err := db.GetCacheConfig(ctx); err == nil && cfg != nil {
-					if !cfg.Enabled || cfg.Timeout == 0 {
-						continue
-					}
+				if cfg, err := db.GetCacheConfig(ctx); err == nil && cfg != nil && cfg.Enabled && cfg.Timeout > 0 {
 					maxAge = time.Duration(cfg.Timeout) * time.Second
 				}
 			}

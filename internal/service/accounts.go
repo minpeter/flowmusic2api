@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -16,7 +17,10 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const maxConcurrentTokenRefreshes = 8
+const (
+	maxConcurrentTokenRefreshes = 8
+	minGenerationCredits        = 20
+)
 
 type leaseEntry struct {
 	token     uint64
@@ -35,7 +39,13 @@ type AccountService struct {
 	leaseNotify    chan struct{}
 	leaseWaiters   int
 
-	refreshSF singleflight.Group
+	refreshSF        singleflight.Group
+	accountRefreshMu sync.Map // int64 -> *sync.Mutex
+}
+
+func (s *AccountService) getAccountRefreshMutex(id int64) *sync.Mutex {
+	mu, _ := s.accountRefreshMu.LoadOrStore(id, &sync.Mutex{})
+	return mu.(*sync.Mutex)
 }
 
 func NewAccountService(cfg config.Config, db *store.Store, client *FlowMusicClient) *AccountService {
@@ -124,7 +134,7 @@ func (s *AccountService) RunRefreshOnce(ctx context.Context) {
 		return
 	}
 	if len(due) == 1 {
-		_, _ = s.RefreshAccount(ctx, due[0])
+		_, _ = s.RefreshAccountIfNeeded(ctx, due[0], lead)
 		return
 	}
 	workers := maxConcurrentTokenRefreshes
@@ -142,13 +152,49 @@ func (s *AccountService) RunRefreshOnce(ctx context.Context) {
 		go func(accountID int64) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			_, _ = s.RefreshAccount(ctx, accountID)
+			_, _ = s.RefreshAccountIfNeeded(ctx, accountID, lead)
 		}(id)
 	}
 	wg.Wait()
 }
 
 func (s *AccountService) RefreshAccount(ctx context.Context, id int64) (*domain.Account, error) {
+	return s.doSingleflightRefresh(ctx, id, func(opCtx context.Context, latest *domain.Account) (*domain.Account, error) {
+		return s.refreshAccountDirectLocked(opCtx, latest)
+	})
+}
+
+// RefreshAccountIfNeeded acquires the per-account lock, reloads the DB row, and
+// double-checks freshness before calling Supabase so stale-snapshot callers never
+// trigger a double-rotation cascade on a single-use refresh token.
+func (s *AccountService) RefreshAccountIfNeeded(ctx context.Context, id int64, lead time.Duration) (*domain.Account, error) {
+	return s.doSingleflightRefresh(ctx, id, func(opCtx context.Context, latest *domain.Account) (*domain.Account, error) {
+		now := time.Now().UTC()
+		if hasCurrentFlowBearer(*latest, now) && !shouldRefreshAccount(*latest, lead, now) {
+			s.applyDefaultProxy(opCtx, latest)
+			return latest, nil
+		}
+		return s.refreshAccountDirectLocked(opCtx, latest)
+	})
+}
+
+// RefreshAccountForUnauthorized handles a 401 retry on a single account. If another
+// goroutine already rotated the bearer after failedBearer was used, returns the fresh
+// DB row without burning another single-use refresh token.
+func (s *AccountService) RefreshAccountForUnauthorized(ctx context.Context, id int64, failedBearer string) (*domain.Account, error) {
+	failedNorm := normalizeBearerToken(failedBearer)
+	return s.doSingleflightRefresh(ctx, id, func(opCtx context.Context, latest *domain.Account) (*domain.Account, error) {
+		now := time.Now().UTC()
+		currentNorm := normalizeBearerToken(firstNonEmpty(latest.AT, latest.FlowBearer))
+		if currentNorm != "" && failedNorm != "" && currentNorm != failedNorm && hasCurrentFlowBearer(*latest, now) {
+			s.applyDefaultProxy(opCtx, latest)
+			return latest, nil
+		}
+		return s.refreshAccountDirectLocked(opCtx, latest)
+	})
+}
+
+func (s *AccountService) doSingleflightRefresh(ctx context.Context, id int64, fn func(opCtx context.Context, latest *domain.Account) (*domain.Account, error)) (*domain.Account, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -160,7 +206,16 @@ func (s *AccountService) RefreshAccount(ctx context.Context, id int64) (*domain.
 		}
 		opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer cancel()
-		return s.refreshAccountDirect(opCtx, id)
+
+		mu := s.getAccountRefreshMutex(id)
+		mu.Lock()
+		defer mu.Unlock()
+
+		latest, err := s.db.GetAccount(opCtx, id)
+		if err != nil {
+			return nil, err
+		}
+		return fn(opCtx, latest)
 	})
 	select {
 	case <-ctx.Done():
@@ -178,18 +233,32 @@ func (s *AccountService) RefreshAccount(ctx context.Context, id int64) (*domain.
 	}
 }
 
-func (s *AccountService) refreshAccountDirect(ctx context.Context, id int64) (*domain.Account, error) {
-	account, err := s.db.GetAccount(ctx, id)
-	if err != nil {
-		return nil, err
-	}
+func (s *AccountService) refreshAccountDirectLocked(ctx context.Context, account *domain.Account) (*domain.Account, error) {
+	id := account.ID
+	originalRT := strings.TrimSpace(account.RefreshToken)
 	s.applyDefaultProxy(ctx, account)
 	updated, err := s.refreshAccountByProtocol(ctx, *account)
 	now := time.Now().UTC()
+
+	// Always commit with a detached context and short timeout so a canceled caller
+	// context can never lose a rotated single-use refresh token.
+	commitCtx, commitCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer commitCancel()
+
 	if err != nil {
 		fields := map[string]any{
-			"last_refresh_at":     now,
-			"last_refresh_result": err.Error(),
+			"last_refresh_at": now,
+		}
+		if isAuthRejectionErr(err) {
+			fields["is_active"] = false
+			fields["last_refresh_result"] = "reauth_required: " + err.Error()
+		} else {
+			fields["last_refresh_result"] = "transient_error: " + err.Error()
+			if retryAfter, limited := isRateLimitFailure(err); limited {
+				s.MarkAccountCooldown(id, retryAfter)
+			} else {
+				s.MarkAccountCooldown(id, 15*time.Second)
+			}
 		}
 		if strings.TrimSpace(updated.Email) != "" && updated.Email != account.Email {
 			fields["email"] = updated.Email
@@ -197,13 +266,14 @@ func (s *AccountService) refreshAccountDirect(ctx context.Context, id int64) (*d
 		if strings.TrimSpace(updated.Name) != "" && updated.Name != account.Name {
 			fields["name"] = updated.Name
 		}
+		// Never overwrite refresh_token with empty on error; only persist if newly rotated.
 		if strings.TrimSpace(updated.RefreshToken) != "" && updated.RefreshToken != account.RefreshToken {
 			fields["refresh_token"] = updated.RefreshToken
 		}
 		if strings.TrimSpace(updated.ProviderToken) != "" && updated.ProviderToken != account.ProviderToken {
 			fields["provider_token"] = updated.ProviderToken
 		}
-		if strings.TrimSpace(updated.ProviderRefreshToken) != "" && updated.ProviderRefreshToken != account.ProviderRefreshToken {
+		if s.cfg.PersistProviderRefreshToken && strings.TrimSpace(updated.ProviderRefreshToken) != "" && updated.ProviderRefreshToken != account.ProviderRefreshToken {
 			fields["provider_refresh_token"] = updated.ProviderRefreshToken
 		}
 		if strings.TrimSpace(updated.FlowBearer) != "" && updated.FlowBearer != account.FlowBearer {
@@ -215,13 +285,21 @@ func (s *AccountService) refreshAccountDirect(ctx context.Context, id int64) (*d
 		if updated.ATExpires != nil {
 			fields["at_expires"] = nullableTimeArg(updated.ATExpires)
 		}
-		_ = s.db.UpdateAccountFields(ctx, id, fields)
+		if originalRT != "" {
+			_ = s.db.UpdateAccountFieldsWithRefreshTokenCAS(commitCtx, id, originalRT, fields)
+		} else {
+			_ = s.db.UpdateAccountFields(commitCtx, id, fields)
+		}
 		return account, err
+	}
+
+	if !s.cfg.PersistProviderRefreshToken {
+		updated.ProviderRefreshToken = ""
 	}
 	fields := map[string]any{
 		"email":                  firstNonEmpty(updated.Email, account.Email),
 		"name":                   updated.Name,
-		"refresh_token":          updated.RefreshToken,
+		"refresh_token":          firstNonEmpty(updated.RefreshToken, account.RefreshToken),
 		"access_token":           updated.AccessToken,
 		"provider_token":         updated.ProviderToken,
 		"provider_refresh_token": updated.ProviderRefreshToken,
@@ -234,11 +312,38 @@ func (s *AccountService) refreshAccountDirect(ctx context.Context, id int64) (*d
 	if strings.TrimSpace(updated.Cookies) != "" {
 		fields["cookies"] = updated.Cookies
 	}
-	if err := s.db.UpdateAccountFields(ctx, id, fields); err != nil {
-		return nil, err
+	if originalRT != "" {
+		err = s.db.UpdateAccountFieldsWithRefreshTokenCAS(commitCtx, id, originalRT, fields)
+		if errors.Is(err, store.ErrRefreshTokenConflict) {
+			if latest, reloadErr := s.db.GetAccount(commitCtx, id); reloadErr == nil && latest != nil {
+				s.applyDefaultProxy(commitCtx, latest)
+				return latest, nil
+			}
+			return nil, err
+		}
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if err := s.db.UpdateAccountFields(commitCtx, id, fields); err != nil {
+			return nil, err
+		}
 	}
 	updated.ID = id
 	return &updated, nil
+}
+
+// MarkAccountOutOfCredits records that an account returned HTTP 402 or exhausted credits.
+func (s *AccountService) MarkAccountOutOfCredits(ctx context.Context, id int64) {
+	if id <= 0 {
+		return
+	}
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = s.db.UpdateAccountFields(commitCtx, id, map[string]any{
+		"credits":            0,
+		"credits_updated_at": time.Now().UTC(),
+	})
 }
 
 func (s *AccountService) RefreshCredits(ctx context.Context, id int64) (*domain.Account, error) {
@@ -256,9 +361,10 @@ func (s *AccountService) RefreshCredits(ctx context.Context, id int64) (*domain.
 		return account, err
 	}
 	_ = s.db.UpdateAccountFields(ctx, id, map[string]any{
-		"credits":           int(info.CreditsRemaining),
-		"tokens_remaining":  info.TokensRemaining,
-		"subscription_tier": info.SubscriptionTier,
+		"credits":            int(info.CreditsRemaining),
+		"credits_updated_at": time.Now().UTC(),
+		"tokens_remaining":   info.TokensRemaining,
+		"subscription_tier":  info.SubscriptionTier,
 	})
 	return s.db.GetAccount(ctx, id)
 }
@@ -273,7 +379,7 @@ func (s *AccountService) ensureFreshBearerForManualRequest(ctx context.Context, 
 	if !needsRefresh {
 		return account, nil
 	}
-	refreshed, err := s.RefreshAccount(ctx, account.ID)
+	refreshed, err := s.RefreshAccountIfNeeded(ctx, account.ID, refreshLead)
 	if err != nil {
 		if hasCurrentFlowBearer(*account, now) {
 			return account, nil
@@ -293,6 +399,10 @@ func (s *AccountService) AcquireExcluding(ctx context.Context, excluded map[int6
 }
 
 func (s *AccountService) AcquireLeaseExcluding(ctx context.Context, excluded map[int64]struct{}, leaseTTL time.Duration) (*domain.Account, func(), error) {
+	return s.AcquirePreferredLease(ctx, 0, excluded, leaseTTL, true)
+}
+
+func (s *AccountService) AcquirePreferredLease(ctx context.Context, preferredAccountID int64, excluded map[int64]struct{}, leaseTTL time.Duration, requireCredits bool) (*domain.Account, func(), error) {
 	if leaseTTL <= 0 {
 		leaseTTL = s.cfg.GenerationTimeout
 	}
@@ -325,10 +435,10 @@ func (s *AccountService) AcquireLeaseExcluding(ctx context.Context, excluded map
 		defaultProxy := s.effectiveDefaultProxy(ctx)
 		now := time.Now().UTC()
 
-		// Pick the best eligible account with the lowest current in-flight count
-		// in a single pass under leaseMu, waking waiters immediately on release.
+		// Pick the preferred account (if available) or best eligible account with the
+		// lowest current in-flight count in a single pass under leaseMu.
 		chosenIdx, leaseToken, anyAtCapacity, earliestExpiry, waitCh := s.selectAndLeaseCandidate(
-			accounts, excluded, skipped, pollingMode, refreshEnabled, refreshLead, now, leaseTTL,
+			accounts, preferredAccountID, excluded, skipped, pollingMode, refreshEnabled, refreshLead, now, leaseTTL, requireCredits,
 		)
 		if chosenIdx < 0 {
 			if !anyAtCapacity {
@@ -356,7 +466,7 @@ func (s *AccountService) AcquireLeaseExcluding(ctx context.Context, excluded map
 		}
 
 		if refreshEnabled && account.AutoRefreshEnabled && canRefreshAccount(account) && shouldRefreshAccount(account, refreshLead, now) {
-			refreshed, err := s.RefreshAccount(ctx, account.ID)
+			refreshed, err := s.RefreshAccountIfNeeded(ctx, account.ID, refreshLead)
 			if err != nil {
 				lastErr = err
 				if hasCurrentFlowBearer(account, now) {
@@ -387,8 +497,19 @@ func (s *AccountService) AcquireLeaseExcluding(ctx context.Context, excluded map
 	}
 }
 
+func accountHasInsufficientCredits(account domain.Account) bool {
+	if account.Credits > 0 && account.Credits < minGenerationCredits {
+		return true
+	}
+	if account.Credits <= 0 && account.CreditsUpdatedAt != nil {
+		return true
+	}
+	return false
+}
+
 func (s *AccountService) selectAndLeaseCandidate(
 	accounts []domain.Account,
+	preferredAccountID int64,
 	excluded map[int64]struct{},
 	skipped map[int64]struct{},
 	pollingMode bool,
@@ -396,8 +517,10 @@ func (s *AccountService) selectAndLeaseCandidate(
 	refreshLead time.Duration,
 	now time.Time,
 	leaseTTL time.Duration,
+	requireCredits bool,
 ) (chosenIdx int, token uint64, anyAtCapacity bool, earliestExpiry time.Time, waitCh chan struct{}) {
 	chosenIdx = -1
+	preferredIdx := -1
 	bestInFlight := 1 << 30
 
 	s.leaseMu.Lock()
@@ -421,6 +544,9 @@ func (s *AccountService) selectAndLeaseCandidate(
 			if _, skip := skipped[account.ID]; skip {
 				continue
 			}
+		}
+		if requireCredits && accountHasInsufficientCredits(account) {
+			continue
 		}
 		usableNow := hasCurrentFlowBearer(account, now)
 		refreshable := refreshEnabled && account.AutoRefreshEnabled && canRefreshAccount(account) && shouldRefreshAccount(account, refreshLead, now)
@@ -451,11 +577,20 @@ func (s *AccountService) selectAndLeaseCandidate(
 			continue
 		}
 
+		if preferredAccountID > 0 && account.ID == preferredAccountID {
+			preferredIdx = i
+			break
+		}
+
 		inflight := len(active)
 		if chosenIdx < 0 || inflight < bestInFlight || (inflight == bestInFlight && candidateBetter(account, accounts[chosenIdx], pollingMode)) {
 			chosenIdx = i
 			bestInFlight = inflight
 		}
+	}
+
+	if preferredIdx >= 0 {
+		chosenIdx = preferredIdx
 	}
 
 	if chosenIdx < 0 {
@@ -505,11 +640,14 @@ func (s *AccountService) acquireExcluding(ctx context.Context, excluded map[int6
 		if _, skip := excluded[account.ID]; skip {
 			continue
 		}
+		if accountHasInsufficientCredits(account) {
+			continue
+		}
 		if strings.TrimSpace(account.ProxyURL) == "" {
 			account.ProxyURL = defaultProxy
 		}
 		if refreshEnabled && account.AutoRefreshEnabled && canRefreshAccount(account) && shouldRefreshAccount(account, refreshLead, now) {
-			refreshed, err := s.RefreshAccount(ctx, account.ID)
+			refreshed, err := s.RefreshAccountIfNeeded(ctx, account.ID, refreshLead)
 			if err != nil {
 				lastErr = err
 				if hasCurrentFlowBearer(account, now) {
@@ -687,15 +825,10 @@ func (s *AccountService) refreshAccountByProtocol(ctx context.Context, account d
 }
 
 func (s *AccountService) refreshAccountByAvailableCredentials(ctx context.Context, account domain.Account) (domain.Account, error) {
+	// When a Supabase refresh_token is present, run the pure Supabase refresh grant
+	// with zero intervening Google OAuth / SaveGoogle calls before DB commit.
 	if strings.TrimSpace(account.RefreshToken) != "" {
-		refreshed, err := s.client.RefreshSupabase(ctx, account)
-		if err == nil {
-			return refreshed, nil
-		}
-		account = refreshed
-		if strings.TrimSpace(account.ProviderToken) == "" && strings.TrimSpace(account.ProviderRefreshToken) == "" {
-			return account, err
-		}
+		return s.client.RefreshSupabaseSession(ctx, account)
 	}
 	if strings.TrimSpace(account.ProviderToken) != "" || strings.TrimSpace(account.ProviderRefreshToken) != "" {
 		return s.refreshWithProviderCredentials(ctx, account)
@@ -753,10 +886,17 @@ func nullableTimeArg(t *time.Time) any {
 }
 
 func hasCurrentFlowBearer(account domain.Account, now time.Time) bool {
-	if strings.TrimSpace(firstNonEmpty(account.FlowBearer, account.AT)) == "" {
+	bearer := normalizeBearerToken(firstNonEmpty(account.AT, account.FlowBearer))
+	if bearer == "" {
 		return false
 	}
-	return account.ATExpires == nil || account.ATExpires.After(now)
+	if account.ATExpires != nil {
+		return account.ATExpires.After(now)
+	}
+	if exp := extractJWTExpiry(bearer); exp != nil {
+		return exp.After(now)
+	}
+	return true
 }
 
 func canRefreshAccount(account domain.Account) bool {
