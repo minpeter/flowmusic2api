@@ -87,6 +87,7 @@ func (s *Server) Handler() http.Handler {
 	r.Get("/login", s.handleLoginPage)
 	r.Get("/manage", s.servePage("manage.html"))
 	r.Get("/test", s.servePage("test.html"))
+	r.Get("/i18n.js", s.servePage("i18n.js"))
 	r.Get("/favicon.ico", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	r.Get("/health", s.handleHealth)
 	r.Get("/healthz", s.handleHealth)
@@ -430,6 +431,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) servePage(name string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFile(w, r, filepath.Join(s.cfg.StaticDir, name))
 	}
 }

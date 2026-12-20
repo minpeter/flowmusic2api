@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#F3F5F8">
 <title>登录 - FlowMusic2API</title>
+<script src="/i18n.js?v=3" defer></script>
 <style>
 :root{
   --bg:#F3F5F8;
@@ -95,7 +96,10 @@ svg.ic{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.75;st
           <div class="auth-sub">管理员控制台与音乐工作台</div>
         </div>
       </div>
-      <span class="ver-pill">Lyria 4</span>
+      <div style="display:flex;align-items:center;gap:8px">
+        <div data-fm-lang-switcher></div>
+        <span class="ver-pill">Lyria 4</span>
+      </div>
     </div>
 
     <form id="loginForm">

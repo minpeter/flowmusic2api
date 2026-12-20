@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>管理控制台 - FlowMusic2API</title>
+    <script src="/i18n.js?v=3" defer></script>
     <style>
         /* Self-hosted utility styles (no remote Tailwind CDN script) */
         *,::before,::after{box-sizing:border-box;border-style:solid;border-width:0;border-color:#E2E8F0}
@@ -81,7 +82,7 @@
         .sb-brand{display:flex;align-items:center;gap:10px;padding:4px 8px 14px;border-bottom:1px solid var(--line);margin-bottom:12px}
         .logo-sq{width:28px;height:28px;border-radius:7px;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;flex-shrink:0}
         .brand-name{font-size:14.5px;font-weight:650;letter-spacing:-.015em;line-height:1.2}
-        .ver-tag{font-size:11px;color:var(--text-3);font-family:var(--mono);display:block}
+        .ver-tag{font-size:10.5px;color:var(--text-3);font-family:var(--mono);display:block;white-space:nowrap}
         .sb-nav{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:2px}
         .sb-group{font-size:11px;font-weight:600;color:var(--text-3);padding:10px 10px 4px;letter-spacing:.03em}
         .sb-group:first-child{padding-top:2px}
@@ -180,6 +181,7 @@
                     <span class="live-pill"><span class="h-2 w-2 rounded-full bg-emerald-500"></span><span>Online</span></span>
                 </div>
                 <div class="flex items-center gap-2">
+                    <div data-fm-lang-switcher></div>
                     <a href="/test" target="_blank" class="inline-flex items-center justify-center rounded-md border border-input bg-white hover:bg-muted h-8 px-3 text-xs font-medium">新窗口打开工作台</a>
                     <button onclick="logout()" class="inline-flex items-center justify-center rounded-md border border-input bg-white hover:bg-muted h-8 px-3 text-xs font-medium gap-1">退出</button>
                 </div>
@@ -1229,11 +1231,25 @@
             const apiKey=await ensureTestAPIKey();
             const frame=$('studioWorkbenchFrame');
             if(frame){
-                const sync=()=>{try{frame.contentWindow&&frame.contentWindow.postMessage({type:'FLOWMUSIC_SYNC_CONFIG',apiKey:apiKey||''},location.origin)}catch(_){}};
+                const sync=()=>{
+                    try{
+                        if(!frame.contentWindow)return;
+                        frame.contentWindow.postMessage({type:'FLOWMUSIC_SYNC_CONFIG',apiKey:apiKey||''},location.origin);
+                        if(window.FlowMusicI18n){
+                            frame.contentWindow.postMessage({type:'FLOWMUSIC_SET_LANG',lang:window.FlowMusicI18n.getLang()},location.origin);
+                            frame.contentWindow.postMessage({type:'FLOWMUSIC_SET_THEME',theme:window.FlowMusicI18n.getTheme()},location.origin);
+                        }
+                    }catch(_){}
+                };
                 if(!frame.dataset.loaded){
                     frame.dataset.loaded='1';
-                    frame.onload=sync;
-                    frame.src='/test?embed=1';
+                    frame.addEventListener('load',sync);
+                    const q=new URLSearchParams({embed:'1',v:'3'});
+                    if(window.FlowMusicI18n){
+                        q.set('lang',window.FlowMusicI18n.getLang());
+                        q.set('theme',window.FlowMusicI18n.getTheme());
+                    }
+                    frame.src='/test?'+q.toString();
                 }else{
                     sync();
                 }

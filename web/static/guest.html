@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#F3F5F8">
 <title>FlowMusic2API 游客创作空间</title>
+<script src="/i18n.js?v=3" defer></script>
 <style>
 :root{
   --canvas:#F3F5F8;
@@ -152,6 +153,7 @@ svg.ic{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.75;st
       </div>
     </div>
     <div class="top-rhs">
+      <div data-fm-lang-switcher></div>
       <div id="usageBar" class="pill hidden">
         <span>个人剩余 <b id="remainingDisplay">-</b></span>
         <span id="globalUsageText" class="hidden">· 全局剩余 <b id="globalRemainingDisplay">-</b></span>
@@ -464,15 +466,21 @@ function drawViz() {
   let t = 0;
   (function loop() {
     const w = c.width, h = c.height;
-    ctx.fillStyle = '#F8FAFC';
+    const dark = document.documentElement.dataset.theme === 'dark';
+    ctx.fillStyle = dark ? '#0C0C0F' : '#F8FAFC';
     ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = 'rgba(15,23,42,.05)';
+    ctx.strokeStyle = dark ? 'rgba(255,255,255,.04)' : 'rgba(15,23,42,.05)';
     ctx.lineWidth = 1;
     for (let x = 0; x < w; x += 56) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
     const active = busy || !a.paused;
+    ctx.save();
     ctx.beginPath();
     ctx.lineWidth = 2.2;
-    ctx.strokeStyle = active ? '#0F766E' : '#CBD5E1';
+    ctx.strokeStyle = active ? (dark ? '#2DD4BF' : '#0F766E') : (dark ? '#27272F' : '#CBD5E1');
+    if (dark && active) {
+      ctx.shadowColor = 'rgba(45,212,191,.45)';
+      ctx.shadowBlur = 10;
+    }
     if (active) {
       t += 0.045;
       for (let x = 0; x <= w; x += 6) {
@@ -483,6 +491,7 @@ function drawViz() {
       ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2);
     }
     ctx.stroke();
+    ctx.restore();
     requestAnimationFrame(loop);
   })();
 }
