@@ -483,8 +483,8 @@ func TestBuildConversationRequestUsesStandardFlowMusicShape(t *testing.T) {
 	if strings.Contains(req.Parts[0].Content, "audio__create_song") {
 		t.Fatalf("conversation prompt should not expose tool internals, got %q", req.Parts[0].Content)
 	}
-	if req.ClientContext.ClarifyingQuestions {
-		t.Fatalf("clarifying_questions should be false, got %v", req.ClientContext.ClarifyingQuestions)
+	if req.ClientContext.ClarifyingQuestions == nil || req.ClientContext.ClarifyingQuestions.SupportsQuestionOptions || req.ClientContext.ClarifyingQuestions.SupportsMultiQuestionOptions {
+		t.Fatalf("clarifying_questions should disable options as object, got %+v", req.ClientContext.ClarifyingQuestions)
 	}
 	if req.ClientContext.GhostwriterVersion != "standard" || req.ClientContext.LyricsIDMap == nil || req.ClientContext.SongQueue == nil {
 		t.Fatalf("unexpected client context: %+v", req.ClientContext)

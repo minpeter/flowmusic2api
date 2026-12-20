@@ -145,13 +145,25 @@ type ConversationPart struct {
 	PartKind string `json:"part_kind"`
 }
 
+type ClarifyingQuestionsConfig struct {
+	SupportsQuestionOptions      bool `json:"supports_question_options"`
+	SupportsMultiQuestionOptions bool `json:"supports_multi_question_options"`
+}
+
+func defaultClarifyingQuestionsOff() *ClarifyingQuestionsConfig {
+	return &ClarifyingQuestionsConfig{
+		SupportsQuestionOptions:      false,
+		SupportsMultiQuestionOptions: false,
+	}
+}
+
 type ConversationClientContext struct {
-	CurrentSongID       string         `json:"current_song_id,omitempty"`
-	SongQueue           []any          `json:"song_queue"`
-	SelectedModel       any            `json:"selected_model"`
-	LyricsIDMap         map[string]any `json:"lyrics_id_map"`
-	GhostwriterVersion  string         `json:"ghostwriter_version"`
-	ClarifyingQuestions bool           `json:"clarifying_questions"`
+	CurrentSongID       string                     `json:"current_song_id,omitempty"`
+	SongQueue           []any                      `json:"song_queue"`
+	SelectedModel       any                        `json:"selected_model"`
+	LyricsIDMap         map[string]any             `json:"lyrics_id_map"`
+	GhostwriterVersion  string                     `json:"ghostwriter_version"`
+	ClarifyingQuestions *ClarifyingQuestionsConfig `json:"clarifying_questions,omitempty"`
 }
 
 type ConversationRequest struct {
@@ -660,7 +672,7 @@ func BuildConversationRequest(prompt, model string) ConversationRequest {
 			SelectedModel:       selected,
 			LyricsIDMap:         map[string]any{},
 			GhostwriterVersion:  modelSpec.GhostwriterVersion,
-			ClarifyingQuestions: false,
+			ClarifyingQuestions: defaultClarifyingQuestionsOff(),
 		},
 		ModelName: modelSpec.FlowMusicModelName,
 		Mode:      modelSpec.FlowMusicMode,
@@ -690,7 +702,7 @@ func BuildDirectToolCallRequest(prompt, model, toolCallID string) DirectToolCall
 			SelectedModel:       spec.SelectedModel,
 			LyricsIDMap:         map[string]any{},
 			GhostwriterVersion:  spec.GhostwriterVersion,
-			ClarifyingQuestions: false,
+			ClarifyingQuestions: defaultClarifyingQuestionsOff(),
 		},
 	}
 }

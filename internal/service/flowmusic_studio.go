@@ -135,7 +135,7 @@ func (c *FlowMusicClient) SendToolCall(
 		"song_queue":           []any{},
 		"lyrics_id_map":        map[string]any{},
 		"client_platform":      "web",
-		"clarifying_questions": false,
+		"clarifying_questions": defaultClarifyingQuestionsOff(),
 	}
 	if mono {
 		clientCtx["is_mono_app"] = true
@@ -274,7 +274,7 @@ func (c *FlowMusicClient) StartMonoConversation(ctx context.Context, account dom
 		"lyrics_id_map":        map[string]any{},
 		"ghostwriter_version":  modelSpec.GhostwriterVersion,
 		"client_platform":      "web",
-		"clarifying_questions": false,
+		"clarifying_questions": defaultClarifyingQuestionsOff(),
 	}
 	body := map[string]any{
 		"parts": []ConversationPart{

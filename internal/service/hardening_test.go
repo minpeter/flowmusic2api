@@ -433,8 +433,8 @@ func TestPromptProtectionAndLyria4DirectDispatch(t *testing.T) {
 		if req.Parts[0].Content != prompt {
 			t.Fatalf("BuildConversationRequest mutated prompt: got %q, want %q", req.Parts[0].Content, prompt)
 		}
-		if req.ClientContext.ClarifyingQuestions {
-			t.Fatalf("expected clarifying_questions=false")
+		if req.ClientContext.ClarifyingQuestions == nil || req.ClientContext.ClarifyingQuestions.SupportsQuestionOptions || req.ClientContext.ClarifyingQuestions.SupportsMultiQuestionOptions {
+			t.Fatalf("expected clarifying_questions object with both flags false, got %+v", req.ClientContext.ClarifyingQuestions)
 		}
 	}
 
@@ -455,15 +455,17 @@ func TestPromptProtectionAndLyria4DirectDispatch(t *testing.T) {
 					Args     map[string]any `json:"args"`
 				} `json:"part"`
 				ClientContext struct {
-					SelectedModel       string `json:"selected_model"`
-					ClarifyingQuestions bool   `json:"clarifying_questions"`
+					SelectedModel       string                     `json:"selected_model"`
+					ClarifyingQuestions *ClarifyingQuestionsConfig `json:"clarifying_questions"`
 				} `json:"client_context"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Fatalf("decode tool-call: %v", err)
 			}
 			toolOrder = append(toolOrder, body.Part.ToolName)
-			sawClarifying = sawClarifying || body.ClientContext.ClarifyingQuestions
+			if body.ClientContext.ClarifyingQuestions == nil || body.ClientContext.ClarifyingQuestions.SupportsQuestionOptions || body.ClientContext.ClarifyingQuestions.SupportsMultiQuestionOptions {
+				sawClarifying = true
+			}
 			if body.Part.ToolName == "lyria__write_song_plan" {
 				planIntent, _ = body.Part.Args["user_intent"].(string)
 			}
