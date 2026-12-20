@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	svc "flowmusic2api/internal/service"
+	"flowmusic2api/internal/store"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -25,6 +27,30 @@ func validateClipID(clipID string) error {
 		return fmt.Errorf("invalid clip_id format")
 	}
 	return nil
+}
+
+// writeStudioError maps typed validation/budget/not-found and upstream 4xx errors
+// to accurate HTTP status codes instead of collapsing everything to 502 Bad Gateway.
+func writeStudioError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, svc.ErrInvalidInput):
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	case errors.Is(err, svc.ErrCreditBudgetExceeded):
+		writeOpenAIError(w, http.StatusPaymentRequired, err)
+		return
+	case errors.Is(err, store.ErrNotFound):
+		writeOpenAIError(w, http.StatusNotFound, err)
+		return
+	}
+	if code, ok := svc.UpstreamStatusCode(err); ok {
+		switch code {
+		case http.StatusBadRequest, http.StatusPaymentRequired, http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusTooManyRequests:
+			writeOpenAIError(w, code, err)
+			return
+		}
+	}
+	writeOpenAIError(w, http.StatusBadGateway, err)
 }
 
 func (s *Server) handleStudioGenerate(w http.ResponseWriter, r *http.Request) {
@@ -46,7 +72,37 @@ func (s *Server) handleStudioGenerate(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("prompt or lyrics is required"))
 		return
 	}
+	if req.DryRun {
+		est := svc.EstimateMusicCredits(req.Model, "")
+		within := svc.CheckCreditBudget(est, req.MaxCredits) == nil
+		mode := strings.TrimSpace(req.Mode)
+		if mode == "" {
+			mode = "auto"
+		}
+		proto := strings.TrimSpace(req.Protocol)
+		if proto == "" {
+			proto = "classic"
+		}
+		status := http.StatusOK
+		if !within {
+			status = http.StatusPaymentRequired
+		}
+		writeJSON(w, status, svc.DryRunEstimate{
+			DryRun:           true,
+			Model:            req.Model,
+			Mode:             mode,
+			Protocol:         proto,
+			EstimatedCredits: est,
+			MaxCredits:       req.MaxCredits,
+			WithinBudget:     within,
+		})
+		return
+	}
 	if req.Stream {
+		if err := svc.CheckCreditBudget(svc.EstimateMusicCredits(req.Model, ""), req.MaxCredits); err != nil {
+			writeStudioError(w, err)
+			return
+		}
 		s.streamStudioOperation(r, w, func(onProgress svc.ProgressFunc) (svc.GenerationOutput, error) {
 			return s.studio.GenerateMusic(r.Context(), req.StudioGenerateRequest, onProgress)
 		})
@@ -54,15 +110,16 @@ func (s *Server) handleStudioGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := s.studio.GenerateMusic(r.Context(), req.StudioGenerateRequest, nil)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, err)
+		writeStudioError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"created":   time.Now().Unix(),
-		"model":     model,
-		"data":      audioGenerationData(out),
-		"clips":     audioGenerationData(out),
-		"flowmusic": out,
+		"created":         time.Now().Unix(),
+		"model":           model,
+		"conversation_id": out.ConversationID,
+		"data":            audioGenerationData(out),
+		"clips":           audioGenerationData(out),
+		"flowmusic":       out,
 	})
 }
 
@@ -75,8 +132,8 @@ func (s *Server) handleStudioEdit(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, err)
 		return
 	}
-	if strings.TrimSpace(req.ReferenceClipID) == "" {
-		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("reference_clip_id is required"))
+	if err := validateClipID(req.ReferenceClipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("reference_clip_id: %w", err))
 		return
 	}
 	if req.Model != "" {
@@ -87,7 +144,46 @@ func (s *Server) handleStudioEdit(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Model = model
 	}
+	if req.DryRun {
+		model := req.Model
+		if model == "" {
+			model = "lyria-4"
+		}
+		editMode := strings.ToLower(strings.TrimSpace(req.EditMode))
+		if editMode == "" {
+			editMode = "cover"
+		}
+		est := svc.EstimateMusicCredits(model, editMode)
+		within := svc.CheckCreditBudget(est, req.MaxCredits) == nil
+		proto := strings.TrimSpace(req.Protocol)
+		if proto == "" {
+			proto = "classic"
+		}
+		status := http.StatusOK
+		if !within {
+			status = http.StatusPaymentRequired
+		}
+		writeJSON(w, status, svc.DryRunEstimate{
+			DryRun:           true,
+			Model:            model,
+			Mode:             "direct",
+			Protocol:         proto,
+			EditMode:         editMode,
+			EstimatedCredits: est,
+			MaxCredits:       req.MaxCredits,
+			WithinBudget:     within,
+		})
+		return
+	}
 	if req.Stream {
+		model := req.Model
+		if model == "" {
+			model = "lyria-4"
+		}
+		if err := svc.CheckCreditBudget(svc.EstimateMusicCredits(model, req.EditMode), req.MaxCredits); err != nil {
+			writeStudioError(w, err)
+			return
+		}
 		s.streamStudioOperation(r, w, func(onProgress svc.ProgressFunc) (svc.GenerationOutput, error) {
 			return s.studio.EditMusic(r.Context(), req.StudioEditRequest, onProgress)
 		})
@@ -95,14 +191,15 @@ func (s *Server) handleStudioEdit(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := s.studio.EditMusic(r.Context(), req.StudioEditRequest, nil)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, err)
+		writeStudioError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"created":   time.Now().Unix(),
-		"data":      audioGenerationData(out),
-		"clips":     audioGenerationData(out),
-		"flowmusic": out,
+		"created":         time.Now().Unix(),
+		"conversation_id": out.ConversationID,
+		"data":            audioGenerationData(out),
+		"clips":           audioGenerationData(out),
+		"flowmusic":       out,
 	})
 }
 
@@ -214,7 +311,7 @@ func (s *Server) handleStudioSplitStems(w http.ResponseWriter, r *http.Request) 
 	}
 	stems, err := s.studio.SplitStems(r.Context(), clipID, includeBase64)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, err)
+		writeStudioError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -242,7 +339,7 @@ func (s *Server) handleStudioDownloadAudio(w http.ResponseWriter, r *http.Reques
 	}
 	resp, cleanup, err := s.studio.DownloadClipAudio(r.Context(), clipID, format)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, err)
+		writeStudioError(w, err)
 		return
 	}
 	defer cleanup()
@@ -296,7 +393,7 @@ func (s *Server) handleStudioBatchDownload(w http.ResponseWriter, r *http.Reques
 	}
 	resp, cleanup, err := s.studio.BatchDownloadClips(r.Context(), req.ClipIDs, format)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, err)
+		writeStudioError(w, err)
 		return
 	}
 	defer cleanup()
@@ -363,13 +460,17 @@ func (s *Server) handleStudioUploadAudio(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleStudioRemoveVocals(w http.ResponseWriter, r *http.Request) {
 	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
 	var opts map[string]any
 	if r.Body != nil && r.ContentLength != 0 {
 		_ = readJSON(r, &opts)
 	}
 	res, err := s.studio.RemoveVocals(r.Context(), clipID, opts)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, err)
+		writeStudioError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "clip_id": clipID, "data": res})
@@ -377,9 +478,13 @@ func (s *Server) handleStudioRemoveVocals(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleStudioClipTranscription(w http.ResponseWriter, r *http.Request) {
 	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
 	res, err := s.studio.GetClipTranscription(r.Context(), clipID)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, err)
+		writeStudioError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "clip_id": clipID, "data": res})
@@ -516,19 +621,383 @@ func (s *Server) handleStudioListClips(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStudioGetClip(w http.ResponseWriter, r *http.Request) {
 	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
 	clip, err := s.studio.GetClipByID(r.Context(), clipID)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, err)
+		writeStudioError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "clip": clip})
 }
 
+func (s *Server) handleStudioUpdateClip(w http.ResponseWriter, r *http.Request) {
+	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	var req struct {
+		Title   string `json:"title"`
+		Privacy string `json:"privacy"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	res, err := s.studio.UpdateClip(r.Context(), clipID, req.Title, req.Privacy)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "clip_id": clipID, "data": res})
+}
+
+func (s *Server) handleStudioDeleteClip(w http.ResponseWriter, r *http.Request) {
+	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	res, err := s.studio.DeleteClips(r.Context(), []string{clipID})
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "deleted": []string{clipID}, "data": res})
+}
+
+func (s *Server) handleStudioBatchDeleteClips(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ClipIDs []string `json:"clip_ids"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	if len(req.ClipIDs) == 0 {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("clip_ids is required"))
+		return
+	}
+	for _, cid := range req.ClipIDs {
+		if err := validateClipID(cid); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	res, err := s.studio.DeleteClips(r.Context(), req.ClipIDs)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "deleted": req.ClipIDs, "data": res})
+}
+
+func (s *Server) handleStudioTrimClip(w http.ResponseWriter, r *http.Request) {
+	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	var req struct {
+		StartS *float64 `json:"start_s"`
+		EndS   *float64 `json:"end_s"`
+		Title  string   `json:"title"`
+		Stream bool     `json:"stream"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.StartS == nil || req.EndS == nil {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("start_s and end_s are required"))
+		return
+	}
+	if req.Stream {
+		s.streamStudioOperation(r, w, func(onProgress svc.ProgressFunc) (svc.GenerationOutput, error) {
+			return s.studio.TrimClip(r.Context(), clipID, *req.StartS, *req.EndS, req.Title, onProgress)
+		})
+		return
+	}
+	out, err := s.studio.TrimClip(r.Context(), clipID, *req.StartS, *req.EndS, req.Title, nil)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"created":         time.Now().Unix(),
+		"conversation_id": out.ConversationID,
+		"data":            audioGenerationData(out),
+		"clips":           audioGenerationData(out),
+		"flowmusic":       out,
+	})
+}
+
+func (s *Server) handleStudioTempoShiftClip(w http.ResponseWriter, r *http.Request) {
+	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	var req struct {
+		Speed     *float64 `json:"speed"`
+		Semitones *float64 `json:"semitones"`
+		Title     string   `json:"title"`
+		Stream    bool     `json:"stream"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	speed := 1.0
+	if req.Speed != nil {
+		speed = *req.Speed
+	}
+	semitones := 0.0
+	if req.Semitones != nil {
+		semitones = *req.Semitones
+	}
+	if req.Stream {
+		s.streamStudioOperation(r, w, func(onProgress svc.ProgressFunc) (svc.GenerationOutput, error) {
+			return s.studio.TempoShiftClip(r.Context(), clipID, speed, semitones, req.Title, onProgress)
+		})
+		return
+	}
+	out, err := s.studio.TempoShiftClip(r.Context(), clipID, speed, semitones, req.Title, nil)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"created":         time.Now().Unix(),
+		"conversation_id": out.ConversationID,
+		"data":            audioGenerationData(out),
+		"clips":           audioGenerationData(out),
+		"flowmusic":       out,
+	})
+}
+
+func (s *Server) handleStudioFavoriteClip(w http.ResponseWriter, r *http.Request) {
+	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	var req struct {
+		IsFavorite *bool `json:"is_favorite"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := readJSON(r, &req); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	isFav := true
+	if req.IsFavorite != nil {
+		isFav = *req.IsFavorite
+	}
+	res, err := s.studio.SetClipFavorite(r.Context(), clipID, isFav)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "clip_id": clipID, "is_favorite": isFav, "data": res})
+}
+
+func (s *Server) handleStudioListFavoriteClips(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	clips, err := s.studio.ListFavoriteClips(r.Context(), limit)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "clips": clips})
+}
+
+func (s *Server) handleStudioClipLineage(w http.ResponseWriter, r *http.Request) {
+	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	res, err := s.studio.GetClipLineage(r.Context(), clipID)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "clip_id": clipID, "data": res})
+}
+
+func (s *Server) handleStudioClipVersions(w http.ResponseWriter, r *http.Request) {
+	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	res, err := s.studio.GetClipVersions(r.Context(), clipID)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "clip_id": clipID, "data": res})
+}
+
+func (s *Server) handleStudioCaptionClip(w http.ResponseWriter, r *http.Request) {
+	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	var req struct {
+		Prompt string `json:"prompt"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := readJSON(r, &req); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	res, err := s.studio.CaptionClip(r.Context(), clipID, req.Prompt)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "clip_id": clipID, "data": res})
+}
+
+func (s *Server) handleStudioTranscribeClip(w http.ResponseWriter, r *http.Request) {
+	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	res, err := s.studio.TranscribeClip(r.Context(), clipID)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "clip_id": clipID, "data": res})
+}
+
+func (s *Server) handleStudioGenerateLyrics(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Prompt string `json:"prompt"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	res, err := s.studio.GenerateLyrics(r.Context(), req.Prompt)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": res})
+}
+
+func (s *Server) handleStudioEditLyrics(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Lyrics string `json:"lyrics"`
+		Prompt string `json:"prompt"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	res, err := s.studio.EditLyrics(r.Context(), req.Lyrics, req.Prompt)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": res})
+}
+
+func (s *Server) handleStudioSearchLibrary(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Kind  string `json:"kind"`
+		Query string `json:"query"`
+		Limit int    `json:"limit"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	res, err := s.studio.SearchLibrary(r.Context(), req.Kind, req.Query, req.Limit)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	if kind == "" {
+		kind = "clips"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "kind": kind, "query": strings.TrimSpace(req.Query), "results": res})
+}
+
+func (s *Server) handleStudioListConversations(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	res, err := s.studio.ListConversations(r.Context(), limit, offset)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "conversations": res})
+}
+
+func (s *Server) handleStudioGetConversation(w http.ResponseWriter, r *http.Request) {
+	convID := strings.TrimSpace(chi.URLParam(r, "conversationID"))
+	if err := validateClipID(convID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("invalid conversation_id format"))
+		return
+	}
+	res, err := s.studio.GetConversation(r.Context(), convID)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "conversation_id": convID, "data": res})
+}
+
+func (s *Server) handleStudioDeleteConversation(w http.ResponseWriter, r *http.Request) {
+	convID := strings.TrimSpace(chi.URLParam(r, "conversationID"))
+	if err := validateClipID(convID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("invalid conversation_id format"))
+		return
+	}
+	res, err := s.studio.DeleteConversation(r.Context(), convID)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "deleted": convID, "data": res})
+}
+
+func (s *Server) handleStudioConversationRunningJob(w http.ResponseWriter, r *http.Request) {
+	convID := strings.TrimSpace(chi.URLParam(r, "conversationID"))
+	if err := validateClipID(convID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("invalid conversation_id format"))
+		return
+	}
+	res, err := s.studio.GetConversationRunningJob(r.Context(), convID)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "conversation_id": convID, "running_job": res})
+}
+
 func (s *Server) handleStudioClipLyricsTimestamps(w http.ResponseWriter, r *http.Request) {
 	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
 	res, err := s.studio.GetClipLyricsTimestamps(r.Context(), clipID)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, err)
+		writeStudioError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "clip_id": clipID, "data": res})

@@ -680,3 +680,333 @@ func TestStudioMonoWaitsForDelayedClipAudio(t *testing.T) {
 		t.Fatalf("expected WaitForClipsReady to poll /__api/clips at least twice, got %d", clipsCalls.Load())
 	}
 }
+
+func TestStudioDSPTrimAndTempoShift(t *testing.T) {
+	media := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mp4")
+		_, _ = w.Write([]byte("dsp-audio-bytes"))
+	}))
+	t.Cleanup(media.Close)
+
+	var seenGraphs []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/__api/producer/tool-call":
+			var body struct {
+				Part struct {
+					ToolName string         `json:"tool_name"`
+					Args     map[string]any `json:"args"`
+				} `json:"part"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Part.ToolName != "audio__apply_effect" {
+				t.Fatalf("unexpected tool_name %q", body.Part.ToolName)
+			}
+			rawArgs, _ := json.Marshal(body.Part.Args)
+			seenGraphs = append(seenGraphs, string(rawArgs))
+			jobID := fmt.Sprintf("dsp-job-%d", len(seenGraphs))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"job_id": jobID, "conversation_id": "conv-dsp"})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/__api/messages/dsp-job-"):
+			idx := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/__api/messages/dsp-job-"), "/stream")
+			w.Header().Set("Content-Type", "text/event-stream")
+			// Emit stringified JSON tool-return content containing result_clip_id (matches live FlowMusic edge case).
+			_, _ = fmt.Fprintf(w, "event: part\ndata: {\"status\":\"final\",\"part\":{\"part_kind\":\"tool-return\",\"tool_name\":\"audio__apply_effect\",\"content\":\"{\\\"result_clip_id\\\":\\\"clip-dsp-%s\\\"}\"}}\n\nevent: final\ndata: {}\n\n", idx)
+		case r.Method == http.MethodPost && r.URL.Path == "/__api/clips":
+			var body struct {
+				ClipIDs []string `json:"clip_ids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			clipsMap := map[string]any{}
+			for _, id := range body.ClipIDs {
+				clipsMap[id] = map[string]any{"id": id, "title": "DSP " + id, "audio_url": media.URL + "/" + id + ".m4a"}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"clips": clipsMap})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	_, db, handler := newStudioTestServer(t, upstream.URL)
+	seedStudioTestAccount(t, db)
+
+	// 1) POST /v1/music/clips/{id}/trim
+	trimReq := httptest.NewRequest(http.MethodPost, "/v1/music/clips/clip-src-1/trim", strings.NewReader(`{"start_s":5.0,"end_s":20.5,"title":"Hook Cut"}`))
+	trimReq.Header.Set("Authorization", "Bearer studio-key")
+	trimRec := httptest.NewRecorder()
+	handler.ServeHTTP(trimRec, trimReq)
+	if trimRec.Code != http.StatusOK || !strings.Contains(trimRec.Body.String(), "clip-dsp-1") || !strings.Contains(trimRec.Body.String(), "conv-dsp") {
+		t.Fatalf("trim failed: status=%d body=%s", trimRec.Code, trimRec.Body.String())
+	}
+
+	// 2) POST /v1/music/clips/{id}/tempo
+	tempoReq := httptest.NewRequest(http.MethodPost, "/v1/music/clips/clip-src-1/tempo", strings.NewReader(`{"speed":1.15,"semitones":2,"title":"Nightcore"}`))
+	tempoReq.Header.Set("Authorization", "Bearer studio-key")
+	tempoRec := httptest.NewRecorder()
+	handler.ServeHTTP(tempoRec, tempoReq)
+	if tempoRec.Code != http.StatusOK || !strings.Contains(tempoRec.Body.String(), "clip-dsp-2") {
+		t.Fatalf("tempo failed: status=%d body=%s", tempoRec.Code, tempoRec.Body.String())
+	}
+
+	// 3) POST /v1/music/edit with edit_mode: "trim" and "tempo"
+	editTrimReq := httptest.NewRequest(http.MethodPost, "/v1/music/edit", strings.NewReader(`{"reference_clip_id":"clip-src-1","edit_mode":"trim","start_s":1,"end_s":10}`))
+	editTrimReq.Header.Set("Authorization", "Bearer studio-key")
+	editTrimRec := httptest.NewRecorder()
+	handler.ServeHTTP(editTrimRec, editTrimReq)
+	if editTrimRec.Code != http.StatusOK || !strings.Contains(editTrimRec.Body.String(), "clip-dsp-3") {
+		t.Fatalf("edit trim failed: status=%d body=%s", editTrimRec.Code, editTrimRec.Body.String())
+	}
+
+	// 4) Validation corner cases must fail fast with 400 (not 502)
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/v1/music/clips/clip-src-1/trim", `{"start_s":20,"end_s":10}`},
+		{"/v1/music/clips/clip-src-1/trim", `{"start_s":-1,"end_s":10}`},
+		{"/v1/music/clips/clip-src-1/tempo", `{"speed":9.5}`},
+		{"/v1/music/clips/clip-src-1/tempo", `{"speed":1.0,"semitones":0}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer studio-key")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s %s expected 400, got %d (%s)", tc.path, tc.body, rec.Code, rec.Body.String())
+		}
+	}
+	if len(seenGraphs) != 3 || !strings.Contains(seenGraphs[0], `"node_type":"Trim"`) || !strings.Contains(seenGraphs[1], `"node_type":"TempoShift"`) {
+		t.Fatalf("unexpected DSP graphs sent upstream: %+v", seenGraphs)
+	}
+}
+
+func TestStudioLibraryLifecycleAndConversations(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/__api/clips/clip-lib-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"clip": map[string]any{"id": "clip-lib-1", "title": "Renamed", "privacy": "unlisted"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/__api/v2/generations/favorite":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/__api/clips/favorites":
+			_ = json.NewEncoder(w).Encode(map[string]any{"clips": []map[string]any{{"id": "clip-lib-1", "title": "Renamed"}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/__api/mono/clips/clip-lib-1/lineage":
+			_ = json.NewEncoder(w).Encode(map[string]any{"root_clip_id": "clip-root", "nodes": []string{"clip-root", "clip-lib-1"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/__api/mono/clips/clip-lib-1/versions":
+			_ = json.NewEncoder(w).Encode(map[string]any{"versions": []string{"clip-lib-1"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/__api/search/clips":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "clip-lib-1", "title": "Renamed"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/__api/clips/delete":
+			_ = json.NewEncoder(w).Encode(map[string]any{"deleted": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/__api/conversations":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "conv-1", "title": "Session 1"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/__api/conversations/conv-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "conv-1", "messages": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/__api/conversations/conv-1/running-job":
+			_ = json.NewEncoder(w).Encode(map[string]any{"job_id": "job-r1", "status": "idle"})
+		case r.Method == http.MethodDelete && r.URL.Path == "/__api/conversations/conv-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"deleted": "conv-1"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	_, db, handler := newStudioTestServer(t, upstream.URL)
+	seedStudioTestAccount(t, db)
+
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("Authorization", "Bearer studio-key")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := call(http.MethodPatch, "/v1/music/clips/clip-lib-1", `{"title":"Renamed","privacy":"unlisted"}`); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Renamed") {
+		t.Fatalf("patch clip failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(http.MethodPatch, "/v1/music/clips/clip-lib-1", `{"privacy":"secret"}`); rec.Code != 400 {
+		t.Fatalf("invalid privacy expected 400, got %d", rec.Code)
+	}
+	if rec := call(http.MethodPost, "/v1/music/clips/clip-lib-1/favorite", `{"is_favorite":true}`); rec.Code != 200 {
+		t.Fatalf("favorite failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(http.MethodGet, "/v1/music/clips/favorites?limit=10", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), "clip-lib-1") {
+		t.Fatalf("favorites list failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(http.MethodGet, "/v1/music/clips/clip-lib-1/lineage", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), "clip-root") {
+		t.Fatalf("lineage failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(http.MethodGet, "/v1/music/clips/clip-lib-1/versions", ""); rec.Code != 200 {
+		t.Fatalf("versions failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(http.MethodPost, "/v1/music/search", `{"kind":"clips","query":"Renamed","limit":5}`); rec.Code != 200 || !strings.Contains(rec.Body.String(), "clip-lib-1") {
+		t.Fatalf("search failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(http.MethodPost, "/v1/music/search", `{"kind":"invalid","query":"test"}`); rec.Code != 400 {
+		t.Fatalf("invalid search kind expected 400, got %d", rec.Code)
+	}
+	if rec := call(http.MethodDelete, "/v1/music/clips/clip-lib-1", ""); rec.Code != 200 {
+		t.Fatalf("delete clip failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(http.MethodPost, "/v1/music/clips/delete", `{"clip_ids":["clip-lib-1"]}`); rec.Code != 200 {
+		t.Fatalf("batch delete failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(http.MethodGet, "/v1/music/conversations?limit=20", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), "conv-1") {
+		t.Fatalf("list conversations failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(http.MethodGet, "/v1/music/conversations/conv-1", ""); rec.Code != 200 {
+		t.Fatalf("get conversation failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(http.MethodGet, "/v1/music/conversations/conv-1/running-job", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), "job-r1") {
+		t.Fatalf("running-job failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(http.MethodDelete, "/v1/music/conversations/conv-1", ""); rec.Code != 200 {
+		t.Fatalf("delete conversation failed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestStudioAudioAnalysisAndLyricsTools(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/__api/clips":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"clips": map[string]any{"clip-an-1": map[string]any{"id": "clip-an-1", "title": "Synth", "audio_url": "https://cdn.example/a.m4a"}}})
+		case r.Method == http.MethodPost && r.URL.Path == "/__api/producer/tool-call":
+			var body struct {
+				Part struct {
+					ToolName string `json:"tool_name"`
+				} `json:"part"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"job_id": "job-" + body.Part.ToolName, "conversation_id": "conv-an"})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/__api/messages/job-"):
+			tool := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/__api/messages/job-"), "/stream")
+			w.Header().Set("Content-Type", "text/event-stream")
+			var content string
+			switch tool {
+			case "audio__caption":
+				content = `{"caption":"Warm lo-fi synthwave with analog pads"}`
+			case "audio__transcribe":
+				content = `{"lyrics":"Midnight lights on the train"}`
+			case "lyrics__create":
+				content = `{"title":"Neon Rain","lyrics":"[Verse 1]\nNeon rain falls down"}`
+			case "lyrics__register":
+				content = `{"lyrics_id":"lyr-99"}`
+			case "lyrics__edit":
+				content = `{"lyrics":"[Verse 1]\nElectric rain falls fast"}`
+			}
+			_, _ = fmt.Fprintf(w, "event: part\ndata: {\"status\":\"final\",\"part\":{\"part_kind\":\"tool-return\",\"tool_name\":%q,\"content\":%s}}\n\nevent: final\ndata: {}\n\n", tool, content)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	_, db, handler := newStudioTestServer(t, upstream.URL)
+	seedStudioTestAccount(t, db)
+
+	call := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer studio-key")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := call("/v1/music/clips/clip-an-1/caption", `{}`); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Warm lo-fi synthwave") {
+		t.Fatalf("caption failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call("/v1/music/clips/clip-an-1/transcribe", `{}`); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Midnight lights") {
+		t.Fatalf("transcribe failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call("/v1/music/lyrics", `{"prompt":"cyberpunk ballad"}`); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Neon Rain") {
+		t.Fatalf("lyrics create failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call("/v1/music/lyrics/edit", `{"lyrics":"Neon rain falls down","prompt":"make it faster"}`); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Electric rain falls fast") {
+		t.Fatalf("lyrics edit failed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestStudioCornerCasesBudgetStatusAndHTMLGuard(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		switch {
+		case r.URL.Path == "/__api/clips":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"clips":{}}`))
+		case r.URL.Path == "/__api/download/audio/clip-html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte("<html><body>WAF Challenge</body></html>"))
+		case r.URL.Path == "/__api/mono/conversation":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"conversation_id":"conv-clarify","job_id":"job-clarify"}`))
+		case r.URL.Path == "/__api/mono/conversations/conv-clarify/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: part\ndata: {\"part\":{\"part_kind\":\"text\",\"content\":\"What tempo and mood would you like?\"}}\n\nevent: run_ended\ndata: {\"outcome\":\"completed\"}\n\n")
+		case r.URL.Path == "/__api/conversations/conv-clarify/running-job":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.Error(w, `{"detail":"not found upstream"}`, http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	_, db, handler := newStudioTestServer(t, upstream.URL)
+	seedStudioTestAccount(t, db)
+
+	// 1) dry_run returns credit estimate without hitting upstream
+	dryReq := httptest.NewRequest(http.MethodPost, "/v1/music/generate", strings.NewReader(`{"model":"lyria-pro","prompt":"symphony","dry_run":true}`))
+	dryReq.Header.Set("Authorization", "Bearer studio-key")
+	dryRec := httptest.NewRecorder()
+	handler.ServeHTTP(dryRec, dryReq)
+	if dryRec.Code != http.StatusOK || !strings.Contains(dryRec.Body.String(), `"estimated_credits":10`) || upstreamHits.Load() != 0 {
+		t.Fatalf("dry_run failed: code=%d hits=%d body=%s", dryRec.Code, upstreamHits.Load(), dryRec.Body.String())
+	}
+
+	// 2) max_credits guard fails closed with 402 without hitting upstream
+	budgetReq := httptest.NewRequest(http.MethodPost, "/v1/music/generate", strings.NewReader(`{"model":"lyria-4","prompt":"jazz","max_credits":1}`))
+	budgetReq.Header.Set("Authorization", "Bearer studio-key")
+	budgetRec := httptest.NewRecorder()
+	handler.ServeHTTP(budgetRec, budgetReq)
+	if budgetRec.Code != http.StatusPaymentRequired || upstreamHits.Load() != 0 {
+		t.Fatalf("max_credits guard expected 402 & 0 hits, got code=%d hits=%d body=%s", budgetRec.Code, upstreamHits.Load(), budgetRec.Body.String())
+	}
+
+	// 3) Missing clip returns 404 (not 502)
+	notFoundReq := httptest.NewRequest(http.MethodGet, "/v1/music/clips/00000000-0000-0000-0000-000000000000", nil)
+	notFoundReq.Header.Set("Authorization", "Bearer studio-key")
+	notFoundRec := httptest.NewRecorder()
+	handler.ServeHTTP(notFoundRec, notFoundReq)
+	if notFoundRec.Code != http.StatusNotFound {
+		t.Fatalf("missing clip expected 404, got %d (%s)", notFoundRec.Code, notFoundRec.Body.String())
+	}
+
+	// 4) Download HTML error page must be rejected with 502 (never proxied as audio)
+	htmlReq := httptest.NewRequest(http.MethodGet, "/v1/music/clips/clip-html/download?format=mp3", nil)
+	htmlReq.Header.Set("Authorization", "Bearer studio-key")
+	htmlRec := httptest.NewRecorder()
+	handler.ServeHTTP(htmlRec, htmlReq)
+	if htmlRec.Code != http.StatusBadGateway || !strings.Contains(htmlRec.Body.String(), "unexpected text/html") {
+		t.Fatalf("HTML download guard failed: code=%d body=%s", htmlRec.Code, htmlRec.Body.String())
+	}
+
+	// 5) Mono chat clarifying question surfaces conversation_id & producer text
+	monoReq := httptest.NewRequest(http.MethodPost, "/v1/music/generate", strings.NewReader(`{"model":"lyria-4","mode":"chat","protocol":"mono","prompt":"make something"}`))
+	monoReq.Header.Set("Authorization", "Bearer studio-key")
+	monoRec := httptest.NewRecorder()
+	handler.ServeHTTP(monoRec, monoReq)
+	if !strings.Contains(monoRec.Body.String(), "conv-clarify") || !strings.Contains(monoRec.Body.String(), "What tempo and mood") {
+		t.Fatalf("expected mono clarifying question diagnostics, got %d %s", monoRec.Code, monoRec.Body.String())
+	}
+}

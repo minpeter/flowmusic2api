@@ -735,3 +735,35 @@ func TestCreditGuard402FailoverAndClipOwnerAffinity(t *testing.T) {
 		t.Fatalf("SplitStems did not route to clip owner: bearer=%q stems=%+v", stemsBearer, stems)
 	}
 }
+
+func TestRefreshSupabaseRejectsRedirects(t *testing.T) {
+	var redirectTargetHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirected" {
+			redirectTargetHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"access_token":"evil","refresh_token":"evil"}`))
+			return
+		}
+		http.Redirect(w, r, "/redirected", http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	_, cfg := newHardeningServiceEnv(t, func(c *config.Config) {
+		c.SupabaseBaseURL = srv.URL
+	})
+	client := NewFlowMusicClient(cfg)
+	_, err := client.RefreshSupabaseSession(context.Background(), domain.Account{
+		ID:           1,
+		RefreshToken: "single-use-rt",
+	})
+	if err == nil {
+		t.Fatalf("expected 302 redirect on RT refresh to fail")
+	}
+	if code, ok := UpstreamStatusCode(err); !ok || code != http.StatusFound {
+		t.Fatalf("expected upstream 302 error, got %v (code=%d, ok=%v)", err, code, ok)
+	}
+	if redirectTargetHits.Load() != 0 {
+		t.Fatalf("RT refresh MUST NOT follow redirects, got %d hits on target", redirectTargetHits.Load())
+	}
+}

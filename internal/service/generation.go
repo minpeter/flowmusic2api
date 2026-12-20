@@ -25,13 +25,14 @@ type GenerationService struct {
 }
 
 type GenerationOutput struct {
-	AccountID    int64        `json:"account_id"`
-	JobID        string       `json:"job_id"`
-	OperationIDs []string     `json:"operation_ids,omitempty"`
-	ClipIDs      []string     `json:"clip_ids"`
-	Clips        []ClipOutput `json:"clips"`
-	RawEvents    []string     `json:"raw_events,omitempty"`
-	GeneratedRaw string       `json:"generated_raw,omitempty"`
+	AccountID      int64        `json:"account_id"`
+	ConversationID string       `json:"conversation_id,omitempty"`
+	JobID          string       `json:"job_id"`
+	OperationIDs   []string     `json:"operation_ids,omitempty"`
+	ClipIDs        []string     `json:"clip_ids"`
+	Clips          []ClipOutput `json:"clips"`
+	RawEvents      []string     `json:"raw_events,omitempty"`
+	GeneratedRaw   string       `json:"generated_raw,omitempty"`
 }
 
 type ClipOutput struct {

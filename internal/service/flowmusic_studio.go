@@ -44,6 +44,7 @@ type MonoStreamResult struct {
 	OperationIDs   []string
 	ClipIDs        []string
 	GeneratedTitle string
+	AssistantText  string
 	Outcome        string
 	RawEvents      []string
 }
@@ -200,8 +201,17 @@ func (c *FlowMusicClient) StreamToolCallResult(
 		}
 		// Direct tool-call SSE may emit either "part" or "message" events containing tool-return content.
 		extractToolReturn := func(node any) {
-			m, ok := node.(map[string]any)
-			if !ok {
+			var m map[string]any
+			switch typed := node.(type) {
+			case map[string]any:
+				m = typed
+			case string:
+				trimmed := strings.TrimSpace(typed)
+				if strings.HasPrefix(trimmed, "{") {
+					_ = json.Unmarshal([]byte(trimmed), &m)
+				}
+			}
+			if m == nil {
 				return
 			}
 			if sp := firstNonEmpty(findString(m, "song_plan_id"), findString(m, "songPlanId")); sp != "" {
@@ -213,6 +223,12 @@ func (c *FlowMusicClient) StreamToolCallResult(
 			if lyr := getString(m, "lyrics"); lyr != "" {
 				out.Lyrics = lyr
 			}
+			for _, cid := range findClipIDs(m) {
+				out.ClipIDs = appendUnique(out.ClipIDs, cid)
+			}
+			for _, oid := range findOperationIDs(m) {
+				out.OperationIDs = appendUnique(out.OperationIDs, oid)
+			}
 			if out.ReturnContent == nil {
 				out.ReturnContent = m
 			} else {
@@ -222,8 +238,8 @@ func (c *FlowMusicClient) StreamToolCallResult(
 			}
 		}
 		if part, ok := payload["part"].(map[string]any); ok {
-			if getString(part, "part_kind") == "tool-return" || ev.Status == "end" {
-				if content, ok := part["content"].(map[string]any); ok {
+			if getString(part, "part_kind") == "tool-return" || ev.Status == "end" || ev.Status == "final" {
+				if content, exists := part["content"]; exists && content != nil {
 					extractToolReturn(content)
 				}
 			}
@@ -231,7 +247,7 @@ func (c *FlowMusicClient) StreamToolCallResult(
 		if parts, ok := payload["parts"].([]any); ok {
 			for _, item := range parts {
 				if pm, ok := item.(map[string]any); ok && getString(pm, "part_kind") == "tool-return" {
-					if content, ok := pm["content"].(map[string]any); ok {
+					if content, exists := pm["content"]; exists && content != nil {
 						extractToolReturn(content)
 					}
 				}
@@ -245,8 +261,8 @@ func (c *FlowMusicClient) StreamToolCallResult(
 		}
 	})
 	out.RawEvents = streamRes.RawEvents
-	out.OperationIDs = streamRes.OperationIDs
-	out.ClipIDs = streamRes.ClipIDs
+	out.OperationIDs = uniqueStrings(append(out.OperationIDs, streamRes.OperationIDs...))
+	out.ClipIDs = uniqueStrings(append(out.ClipIDs, streamRes.ClipIDs...))
 	return out, err
 }
 
@@ -406,6 +422,11 @@ func (c *FlowMusicClient) StreamMonoConversation(
 			}
 		case "part_started", "part_finalized", "part":
 			ev := parseConversationStreamEventFromMap("part", data, payloadMap)
+			if ev.PartKind == "text" && ev.TextContent != "" {
+				result.AssistantText = ev.TextContent
+			} else if ev.TextDelta != "" && (ev.PartKind == "" || ev.PartKind == "text") {
+				result.AssistantText += ev.TextDelta
+			}
 			if onProgress != nil {
 				for _, m := range ev.ProgressMessages() {
 					onProgress("upstream_stream", m)
@@ -487,6 +508,15 @@ func (c *FlowMusicClient) DownloadClipAudio(ctx context.Context, account domain.
 		}
 		return nil, uerr
 	}
+	if ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))); strings.HasPrefix(ct, "text/html") {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		_ = resp.Body.Close()
+		return nil, &upstreamHTTPError{
+			Operation:  "download clip audio",
+			StatusCode: http.StatusBadGateway,
+			Body:       "unexpected text/html response: " + truncate(string(body), 200),
+		}
+	}
 	return resp, nil
 }
 
@@ -538,6 +568,15 @@ func (c *FlowMusicClient) BatchDownloadClips(ctx context.Context, account domain
 			uerr.RetryAfter = parseRateLimitRetryAfter(resp.Header)
 		}
 		return nil, uerr
+	}
+	if ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))); strings.HasPrefix(ct, "text/html") {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		_ = resp.Body.Close()
+		return nil, &upstreamHTTPError{
+			Operation:  "batch download clips",
+			StatusCode: http.StatusBadGateway,
+			Body:       "unexpected text/html response: " + truncate(string(errBody), 200),
+		}
 	}
 	return resp, nil
 }
@@ -945,6 +984,200 @@ func (c *FlowMusicClient) DialUpstreamWebSocket(ctx context.Context, account dom
 		return nil, err
 	}
 	return conn, nil
+}
+
+// UpdateClip updates a clip's title and/or privacy ("public" | "unlisted" | "private") via PATCH /__api/clips/{clipID}.
+func (c *FlowMusicClient) UpdateClip(ctx context.Context, account domain.Account, clipID, title, privacy string) (map[string]any, error) {
+	clipID = strings.TrimSpace(clipID)
+	if clipID == "" {
+		return nil, fmt.Errorf("%w: clip_id is required", ErrInvalidInput)
+	}
+	body := map[string]any{}
+	if strings.TrimSpace(title) != "" {
+		body["title"] = strings.TrimSpace(title)
+	}
+	if strings.TrimSpace(privacy) != "" {
+		p := strings.ToLower(strings.TrimSpace(privacy))
+		switch p {
+		case "public", "unlisted", "private":
+			body["privacy"] = p
+		default:
+			return nil, fmt.Errorf("%w: unsupported privacy %q (allowed: public, unlisted, private)", ErrInvalidInput, privacy)
+		}
+	}
+	if len(body) == 0 {
+		return nil, fmt.Errorf("%w: at least one of title or privacy is required", ErrInvalidInput)
+	}
+	var payload map[string]any
+	endpoint := c.cfg.FlowMusicBaseURL + "/__api/clips/" + url.PathEscape(clipID)
+	if err := c.doJSON(ctx, account.ProxyURL, http.MethodPatch, endpoint, &account, body, &payload, nil); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// DeleteClips permanently deletes one or more clips via POST /__api/clips/delete.
+func (c *FlowMusicClient) DeleteClips(ctx context.Context, account domain.Account, clipIDs []string) (map[string]any, error) {
+	cleaned := uniqueStrings(clipIDs)
+	if len(cleaned) == 0 {
+		return nil, fmt.Errorf("%w: clip_ids is required", ErrInvalidInput)
+	}
+	var payload map[string]any
+	endpoint := c.cfg.FlowMusicBaseURL + "/__api/clips/delete"
+	if err := c.doJSON(ctx, account.ProxyURL, http.MethodPost, endpoint, &account, map[string]any{"clip_ids": cleaned}, &payload, nil); err != nil {
+		return nil, err
+	}
+	if payload == nil {
+		payload = map[string]any{"deleted": cleaned}
+	}
+	return payload, nil
+}
+
+// SetClipFavorite toggles favorite status via POST /__api/v2/generations/favorite.
+func (c *FlowMusicClient) SetClipFavorite(ctx context.Context, account domain.Account, clipID string, isFavorite bool) (map[string]any, error) {
+	clipID = strings.TrimSpace(clipID)
+	if clipID == "" {
+		return nil, fmt.Errorf("%w: clip_id is required", ErrInvalidInput)
+	}
+	var payload map[string]any
+	endpoint := c.cfg.FlowMusicBaseURL + "/__api/v2/generations/favorite"
+	body := map[string]any{"clip_id": clipID, "is_favorite": isFavorite}
+	if err := c.doJSON(ctx, account.ProxyURL, http.MethodPost, endpoint, &account, body, &payload, nil); err != nil {
+		return nil, err
+	}
+	if payload == nil {
+		payload = map[string]any{"clip_id": clipID, "is_favorite": isFavorite}
+	}
+	return payload, nil
+}
+
+// GetFavoriteClips lists favorited clips via GET /__api/clips/favorites.
+func (c *FlowMusicClient) GetFavoriteClips(ctx context.Context, account domain.Account, limit int) ([]ClipResult, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	var payload map[string]any
+	endpoint := c.cfg.FlowMusicBaseURL + "/__api/clips/favorites?limit=" + strconv.Itoa(limit)
+	if err := c.doJSON(ctx, account.ProxyURL, http.MethodGet, endpoint, &account, nil, &payload, nil); err != nil {
+		return nil, err
+	}
+	return clipsFromPayload(payload), nil
+}
+
+// GetClipLineage fetches the ancestry/derivation graph of a clip via GET /__api/mono/clips/{clipID}/lineage.
+func (c *FlowMusicClient) GetClipLineage(ctx context.Context, account domain.Account, clipID string) (any, error) {
+	clipID = strings.TrimSpace(clipID)
+	if clipID == "" {
+		return nil, fmt.Errorf("%w: clip_id is required", ErrInvalidInput)
+	}
+	var payload any
+	endpoint := c.cfg.FlowMusicBaseURL + "/__api/mono/clips/" + url.PathEscape(clipID) + "/lineage"
+	if err := c.doJSON(ctx, account.ProxyURL, http.MethodGet, endpoint, &account, nil, &payload, nil); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// GetClipVersions fetches sibling/version clips via GET /__api/mono/clips/{clipID}/versions.
+func (c *FlowMusicClient) GetClipVersions(ctx context.Context, account domain.Account, clipID string) (any, error) {
+	clipID = strings.TrimSpace(clipID)
+	if clipID == "" {
+		return nil, fmt.Errorf("%w: clip_id is required", ErrInvalidInput)
+	}
+	var payload any
+	endpoint := c.cfg.FlowMusicBaseURL + "/__api/mono/clips/" + url.PathEscape(clipID) + "/versions"
+	if err := c.doJSON(ctx, account.ProxyURL, http.MethodGet, endpoint, &account, nil, &payload, nil); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// SearchLibrary queries POST /__api/search/{kind} where kind is clips, playlists, or users.
+func (c *FlowMusicClient) SearchLibrary(ctx context.Context, account domain.Account, kind, query string, limit int) (any, error) {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if kind == "" {
+		kind = "clips"
+	}
+	switch kind {
+	case "clips", "playlists", "users":
+	default:
+		return nil, fmt.Errorf("%w: unsupported search kind %q (allowed: clips, playlists, users)", ErrInvalidInput, kind)
+	}
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil, fmt.Errorf("%w: query is required", ErrInvalidInput)
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	var payload any
+	endpoint := c.cfg.FlowMusicBaseURL + "/__api/search/" + kind
+	body := map[string]any{"query": query, "limit": limit}
+	if err := c.doJSON(ctx, account.ProxyURL, http.MethodPost, endpoint, &account, body, &payload, nil); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// ListConversations queries GET /__api/conversations?limit=...&offset=...
+func (c *FlowMusicClient) ListConversations(ctx context.Context, account domain.Account, limit, offset int) (any, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	var payload any
+	endpoint := fmt.Sprintf("%s/__api/conversations?limit=%d&offset=%d", c.cfg.FlowMusicBaseURL, limit, offset)
+	if err := c.doJSON(ctx, account.ProxyURL, http.MethodGet, endpoint, &account, nil, &payload, nil); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// GetConversation queries GET /__api/conversations/{conversationID}.
+func (c *FlowMusicClient) GetConversation(ctx context.Context, account domain.Account, conversationID string) (any, error) {
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" {
+		return nil, fmt.Errorf("%w: conversation_id is required", ErrInvalidInput)
+	}
+	var payload any
+	endpoint := c.cfg.FlowMusicBaseURL + "/__api/conversations/" + url.PathEscape(conversationID)
+	if err := c.doJSON(ctx, account.ProxyURL, http.MethodGet, endpoint, &account, nil, &payload, nil); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// DeleteConversation deletes a conversation via DELETE /__api/conversations/{conversationID}.
+func (c *FlowMusicClient) DeleteConversation(ctx context.Context, account domain.Account, conversationID string) (any, error) {
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" {
+		return nil, fmt.Errorf("%w: conversation_id is required", ErrInvalidInput)
+	}
+	var payload any
+	endpoint := c.cfg.FlowMusicBaseURL + "/__api/conversations/" + url.PathEscape(conversationID)
+	if err := c.doJSON(ctx, account.ProxyURL, http.MethodDelete, endpoint, &account, map[string]any{}, &payload, nil); err != nil {
+		return nil, err
+	}
+	if payload == nil {
+		payload = map[string]any{"deleted": conversationID}
+	}
+	return payload, nil
+}
+
+// GetConversationRunningJob queries GET /__api/conversations/{conversationID}/running-job.
+func (c *FlowMusicClient) GetConversationRunningJob(ctx context.Context, account domain.Account, conversationID string) (map[string]any, error) {
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" {
+		return nil, fmt.Errorf("%w: conversation_id is required", ErrInvalidInput)
+	}
+	var payload map[string]any
+	endpoint := c.cfg.FlowMusicBaseURL + "/__api/conversations/" + url.PathEscape(conversationID) + "/running-job"
+	if err := c.doJSON(ctx, account.ProxyURL, http.MethodGet, endpoint, &account, nil, &payload, nil); err != nil {
+		return nil, err
+	}
+	return payload, nil
 }
 
 func findBool(value any, key string) bool {

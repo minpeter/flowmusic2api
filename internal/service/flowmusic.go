@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -82,6 +83,22 @@ type ClipResult struct {
 	OperationType   string  `json:"operation_type,omitempty"`
 	DurationSeconds float64 `json:"duration_seconds,omitempty"`
 	CreatedAt       string  `json:"created_at,omitempty"`
+}
+
+// Typed domain/service errors so HTTP handlers preserve accurate 4xx status codes
+// instead of collapsing client/upstream validation errors into 502 Bad Gateway.
+var (
+	ErrInvalidInput         = errors.New("invalid input")
+	ErrCreditBudgetExceeded = errors.New("credit budget exceeded")
+)
+
+// UpstreamStatusCode extracts the HTTP status code from a wrapped upstreamHTTPError.
+func UpstreamStatusCode(err error) (int, bool) {
+	var uerr *upstreamHTTPError
+	if errors.As(err, &uerr) && uerr != nil && uerr.StatusCode > 0 {
+		return uerr.StatusCode, true
+	}
+	return 0, false
 }
 
 type upstreamHTTPError struct {
@@ -210,7 +227,7 @@ func (c *FlowMusicClient) RefreshSupabaseSession(ctx context.Context, account do
 	}
 	body := map[string]string{"refresh_token": refreshToken}
 	var payload map[string]any
-	if err := c.doJSONForAccount(ctx, account.ID, account.ProxyURL, http.MethodPost, c.cfg.SupabaseBaseURL+"/auth/v1/token?grant_type=refresh_token", nil, body, &payload, func(req *http.Request) {
+	if err := c.doJSONForAccountOptions(ctx, account.ID, account.ProxyURL, http.MethodPost, c.cfg.SupabaseBaseURL+"/auth/v1/token?grant_type=refresh_token", nil, body, &payload, true, func(req *http.Request) {
 		req.Header.Set("apikey", c.cfg.SupabaseAnonKey)
 		req.Header.Set("Authorization", "Bearer "+c.cfg.SupabaseAnonKey)
 		req.Header.Set("User-Agent", defaultChromeUserAgent)
@@ -1360,6 +1377,10 @@ func (c *FlowMusicClient) doJSON(ctx context.Context, proxyURL, method, url stri
 }
 
 func (c *FlowMusicClient) doJSONForAccount(ctx context.Context, accountID int64, proxyURL, method, url string, account *domain.Account, body any, out any, mutate func(*http.Request)) error {
+	return c.doJSONForAccountOptions(ctx, accountID, proxyURL, method, url, account, body, out, false, mutate)
+}
+
+func (c *FlowMusicClient) doJSONForAccountOptions(ctx context.Context, accountID int64, proxyURL, method, url string, account *domain.Account, body any, out any, noRedirect bool, mutate func(*http.Request)) error {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -1384,6 +1405,13 @@ func (c *FlowMusicClient) doJSONForAccount(ctx context.Context, accountID int64,
 	httpClient, err := c.getHTTPClientForAccount(accountID, proxyURL)
 	if err != nil {
 		return err
+	}
+	if noRedirect {
+		cloned := *httpClient
+		cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		httpClient = &cloned
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -1734,10 +1762,14 @@ type sseToolContentFast struct {
 	ClipID            string   `json:"clip_id"`
 	ClipIDA           string   `json:"clip_id_a"`
 	ClipIDB           string   `json:"clip_id_b"`
+	ResultClipID      string   `json:"result_clip_id"`
+	OutputClipID      string   `json:"output_clip_id"`
 	ClipIDs           []string `json:"clip_ids"`
 	ClipIDCamel       string   `json:"clipId"`
 	ClipIDACamel      string   `json:"clipIdA"`
 	ClipIDBCamel      string   `json:"clipIdB"`
+	ResultClipIDCamel string   `json:"resultClipId"`
+	OutputClipIDCamel string   `json:"outputClipId"`
 	ClipIDsCamel      []string `json:"clipIds"`
 }
 
@@ -1786,6 +1818,17 @@ func parseConversationStreamEvent(eventName, data string) ConversationStreamEven
 			var text string
 			if json.Unmarshal(contentRaw, &text) == nil {
 				event.TextContent = strings.TrimSpace(text)
+				if strings.HasPrefix(event.TextContent, "{") || strings.HasPrefix(event.TextContent, "[") {
+					var nested any
+					if json.Unmarshal([]byte(event.TextContent), &nested) == nil {
+						for _, id := range findOperationIDs(nested) {
+							event.OperationIDs = appendUnique(event.OperationIDs, id)
+						}
+						for _, id := range findClipIDs(nested) {
+							event.ClipIDs = appendUnique(event.ClipIDs, id)
+						}
+					}
+				}
 			}
 		case '{':
 			if bytes.IndexByte(contentRaw[1:], '{') < 0 {
@@ -1814,7 +1857,9 @@ func parseConversationStreamEvent(eventName, data string) ConversationStreamEven
 					}
 					for _, id := range []string{
 						c.ClipID, c.ClipIDA, c.ClipIDB,
+						c.ResultClipID, c.OutputClipID,
 						c.ClipIDCamel, c.ClipIDACamel, c.ClipIDBCamel,
+						c.ResultClipIDCamel, c.OutputClipIDCamel,
 					} {
 						if id != "" {
 							event.ClipIDs = appendUnique(event.ClipIDs, id)
@@ -2121,7 +2166,8 @@ func hasOperationAncestor(ancestors []string) bool {
 
 func isClipIDKey(key string) bool {
 	key = normalizeFieldName(key)
-	return key == "clipid" || key == "clipids" || key == "clipida" || key == "clipidb" || key == "clip_id"
+	return key == "clipid" || key == "clipids" || key == "clipida" || key == "clipidb" ||
+		key == "resultclipid" || key == "outputclipid" || key == "clip_id"
 }
 
 func appendClipIDValues(values []string, value any) []string {
@@ -2141,7 +2187,7 @@ func appendClipIDValues(values []string, value any) []string {
 func hasClipAncestor(ancestors []string) bool {
 	for _, ancestor := range ancestors {
 		switch normalizeFieldName(ancestor) {
-		case "clip", "clips", "cliplist", "clipdata", "generatedclips":
+		case "clip", "clips", "cliplist", "clipdata", "generatedclips", "clipoutputs":
 			return true
 		}
 	}
