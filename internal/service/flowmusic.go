@@ -1011,6 +1011,107 @@ func (c *FlowMusicClient) GetClips(ctx context.Context, account domain.Account, 
 	return orderClipsByIDs(out, clipIDs), nil
 }
 
+func clipHasReadyAudio(clip ClipResult) bool {
+	return strings.TrimSpace(clip.AudioURL) != "" || strings.TrimSpace(clip.WavURL) != ""
+}
+
+func readyClipsOnly(clips []ClipResult) []ClipResult {
+	out := make([]ClipResult, 0, len(clips))
+	for _, c := range clips {
+		if clipHasReadyAudio(c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// WaitForClipsReady polls POST /__api/clips until every requested clip has a ready
+// audio URL (or until deadline). If clips are already ready on the first fetch, it
+// returns immediately with zero delay. This handles Mono/async flows where FlowMusic
+// emits clip_id_a before audio rendering completes.
+func (c *FlowMusicClient) WaitForClipsReady(
+	ctx context.Context,
+	account domain.Account,
+	clipIDs []string,
+	deadline time.Time,
+	onProgress func(stage, message string),
+) ([]ClipResult, error) {
+	cleanIDs := uniqueStrings(clipIDs)
+	if len(cleanIDs) == 0 {
+		return nil, nil
+	}
+	pollInterval := time.Second
+	timer := time.NewTimer(pollInterval)
+	timer.Stop()
+	defer timer.Stop()
+
+	var firstPartialAt time.Time
+	var lastReady []ClipResult
+	var lastErr error
+	attempt := 0
+
+	for {
+		attempt++
+		clips, err := c.GetClips(ctx, account, cleanIDs)
+		if err != nil {
+			if isAuthFailure(err) || isNonRetryableAccountFailure(err) {
+				return lastReady, err
+			}
+			lastErr = err
+		} else {
+			ready := readyClipsOnly(clips)
+			if len(ready) >= len(cleanIDs) {
+				return ready, nil
+			}
+			if len(ready) > 0 {
+				lastReady = ready
+				if firstPartialAt.IsZero() {
+					firstPartialAt = time.Now()
+				}
+				// If one of multiple clips (e.g. A/B track) is ready and the other does not
+				// materialize within 15s, return the ready clip(s) cleanly.
+				if time.Since(firstPartialAt) >= 15*time.Second {
+					return lastReady, nil
+				}
+			}
+			if onProgress != nil && (attempt == 1 || attempt%5 == 0) {
+				onProgress("polling", fmt.Sprintf("等待音频渲染完成 (%d/%d)...", len(ready), len(cleanIDs)))
+			}
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		wait := pollInterval
+		if wait > remaining {
+			wait = remaining
+		}
+		if pollInterval < 3*time.Second {
+			pollInterval += time.Second
+		}
+		timer.Reset(wait)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return lastReady, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if len(lastReady) > 0 {
+		return lastReady, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("clips %v did not become ready with audio before timeout", cleanIDs)
+}
+
 func clipsFromPayload(payload map[string]any) []ClipResult {
 	raw := findValue(payload, "clips")
 	if raw == nil {

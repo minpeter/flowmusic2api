@@ -490,20 +490,56 @@ func (c *FlowMusicClient) DownloadClipAudio(ctx context.Context, account domain.
 	return resp, nil
 }
 
-// BatchDownloadClips invokes POST /__api/batch-download-clip.
-func (c *FlowMusicClient) BatchDownloadClips(ctx context.Context, account domain.Account, clipIDs []string, format string) (map[string]any, error) {
+// BatchDownloadClips invokes POST /__api/batch-download-clip and returns the raw
+// upstream HTTP response (typically application/zip binary archive). Caller must close Resp.Body.
+func (c *FlowMusicClient) BatchDownloadClips(ctx context.Context, account domain.Account, clipIDs []string, format string) (*http.Response, error) {
 	if len(clipIDs) == 0 {
 		return nil, fmt.Errorf("clip_ids is required")
 	}
-	body := map[string]any{"clip_ids": clipIDs}
-	if strings.TrimSpace(format) != "" {
-		body["format"] = strings.ToLower(strings.TrimSpace(format))
+	format = strings.ToLower(strings.TrimSpace(format))
+	switch format {
+	case "", "mp3", "wav", "m4a":
+	default:
+		return nil, fmt.Errorf("unsupported audio format %q (allowed: mp3, wav, m4a)", format)
 	}
-	var payload map[string]any
-	if err := c.doJSON(ctx, account.ProxyURL, http.MethodPost, c.cfg.FlowMusicBaseURL+"/__api/batch-download-clip", &account, body, &payload, nil); err != nil {
+	body := map[string]any{"clip_ids": clipIDs}
+	if format != "" {
+		body["format"] = format
+	}
+	rawBody, err := json.Marshal(body)
+	if err != nil {
 		return nil, err
 	}
-	return payload, nil
+	endpoint := c.cfg.FlowMusicBaseURL + "/__api/batch-download-clip"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
+	if err != nil {
+		return nil, err
+	}
+	c.applyFlowHeaders(req, &account)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/zip, application/octet-stream, application/json")
+	streamClient, err := c.getStreamHTTPClientForAccount(account.ID, account.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		uerr := &upstreamHTTPError{
+			Operation:  "batch download clips",
+			StatusCode: resp.StatusCode,
+			Body:       string(errBody),
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			uerr.RetryAfter = parseRateLimitRetryAfter(resp.Header)
+		}
+		return nil, uerr
+	}
+	return resp, nil
 }
 
 // UploadAudio uploads an audio file via multipart POST /__api/producer/upload-audio.
@@ -665,9 +701,13 @@ func (c *FlowMusicClient) GenerateCoverImage(ctx context.Context, account domain
 	if err := c.doJSON(ctx, account.ProxyURL, http.MethodPost, c.cfg.FlowMusicBaseURL+"/__api/generate/image", &account, body, &payload, nil); err != nil {
 		return CoverImageResult{}, err
 	}
-	imgURL := firstNonEmpty(findString(payload, "image_url"), findString(payload, "url"), findString(payload, "src"))
+	imageID := firstNonEmpty(findString(payload, "image_id"), findString(payload, "id"))
+	imgURL := firstNonEmpty(findString(payload, "image_url"), findString(payload, "url"), findString(payload, "src"), findString(payload, "asset_url"))
+	if imgURL == "" && imageID != "" {
+		imgURL = "https://media.flowmusic.app/assets/" + url.PathEscape(imageID) + ".jpg"
+	}
 	return CoverImageResult{
-		ImageID:     firstNonEmpty(findString(payload, "image_id"), findString(payload, "id")),
+		ImageID:     imageID,
 		ImageURL:    imgURL,
 		OriginalURL: imgURL,
 	}, nil

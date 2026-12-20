@@ -523,3 +523,160 @@ func TestStudioRealtimeWebSocketBridge(t *testing.T) {
 		t.Fatalf("unexpected WS echo: %+v", second)
 	}
 }
+
+func seedStudioTestAccount(t *testing.T, db *store.Store) {
+	t.Helper()
+	if _, err := db.CreateAccount(context.Background(), domain.Account{
+		Email:        "qa@example.test",
+		ProtocolMode: "bearer",
+		FlowBearer:   "test-bearer-token",
+		IsActive:     true,
+		Credits:      100,
+	}); err != nil {
+		t.Fatalf("CreateAccount() error = %v", err)
+	}
+}
+
+func TestStudioBatchDownloadStreamsZip(t *testing.T) {
+	zipBytes := []byte("PK\x03\x04fake-zip-archive-payload")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/__api/batch-download-clip" {
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			ClipIDs []string `json:"clip_ids"`
+			Format  string   `json:"format"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode batch-download body: %v", err)
+		}
+		if len(body.ClipIDs) != 1 || body.ClipIDs[0] != "clip-zip-1" || body.Format != "mp3" {
+			t.Fatalf("unexpected batch-download request: %+v", body)
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", `attachment; filename="tracks.zip"`)
+		_, _ = w.Write(zipBytes)
+	}))
+	t.Cleanup(upstream.Close)
+
+	_, db, handler := newStudioTestServer(t, upstream.URL)
+	seedStudioTestAccount(t, db)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/music/clips/batch-download", strings.NewReader(`{"clip_ids":["clip-zip-1"],"format":"mp3"}`))
+	req.Header.Set("Authorization", "Bearer studio-key")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("batch-download status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/zip") {
+		t.Fatalf("unexpected Content-Type = %q", ct)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), zipBytes) {
+		t.Fatalf("unexpected zip bytes: %x", rec.Body.Bytes())
+	}
+
+	// Invalid format must be rejected with 400.
+	badReq := httptest.NewRequest(http.MethodPost, "/v1/music/clips/batch-download", strings.NewReader(`{"clip_ids":["clip-zip-1"],"format":"ogg"}`))
+	badReq.Header.Set("Authorization", "Bearer studio-key")
+	badRec := httptest.NewRecorder()
+	handler.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsupported format, got %d", badRec.Code)
+	}
+}
+
+func TestStudioCoverImageFallbackURL(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/__api/generate/image" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// Upstream returns only image_id without url field.
+		_, _ = w.Write([]byte(`{"image_id":"00000000-0000-0000-0000-000000000042"}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	_, db, handler := newStudioTestServer(t, upstream.URL)
+	seedStudioTestAccount(t, db)
+	// Keep test offline/hermetic by disabling local media caching for this assertion.
+	if err := db.UpdateCacheConfig(context.Background(), domain.CacheConfig{Enabled: false}); err != nil {
+		t.Fatalf("UpdateCacheConfig() error = %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/music/cover", strings.NewReader(`{"prompt":"retro neon vinyl"}`))
+	req.Header.Set("Authorization", "Bearer studio-key")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cover status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		ImageID string `json:"image_id"`
+		URL     string `json:"url"`
+		Data    []struct {
+			ImageID     string `json:"image_id"`
+			URL         string `json:"url"`
+			OriginalURL string `json:"original_url"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal cover response: %v", err)
+	}
+	wantURL := "https://media.flowmusic.app/assets/00000000-0000-0000-0000-000000000042.jpg"
+	if payload.URL != wantURL || len(payload.Data) != 1 || payload.Data[0].URL != wantURL || payload.Data[0].OriginalURL != wantURL {
+		t.Fatalf("expected canonical CDN fallback URL %q, got %+v", wantURL, payload)
+	}
+}
+
+func TestStudioMonoWaitsForDelayedClipAudio(t *testing.T) {
+	var clipsCalls atomic.Int32
+	media := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mp4")
+		_, _ = w.Write([]byte("delayed-mono-audio"))
+	}))
+	t.Cleanup(media.Close)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/__api/mono/conversation":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"conversation_id":"conv-mono-delay","job_id":"job-mono-delay"}`))
+		case r.URL.Path == "/__api/mono/conversations/conv-mono-delay/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: part_finalized\ndata: {\"part\":{\"part_kind\":\"tool-return\",\"tool_name\":\"lyria__generate_song_async\",\"content\":{\"clip_id_a\":\"clip-mono-delayed\",\"operation_id_a\":\"op-mono-delayed\",\"estimated_time\":35.0}}}\n\n")
+			_, _ = fmt.Fprint(w, "event: complete\ndata: {\"type\":\"complete\"}\n\n")
+		case r.URL.Path == "/__api/clips":
+			n := clipsCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				// First call: clip not yet written / audio not ready
+				_, _ = w.Write([]byte(`{"clips":{}}`))
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"clips":{"clip-mono-delayed":{"id":"clip-mono-delayed","title":"Delayed Mono","audio_url":"%s/delayed.m4a"}}}`, media.URL)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	_, db, handler := newStudioTestServer(t, upstream.URL)
+	seedStudioTestAccount(t, db)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/music/generate", strings.NewReader(`{"model":"lyria-4","mode":"chat","protocol":"mono","prompt":"dreamy synthwave"}`))
+	req.Header.Set("Authorization", "Bearer studio-key")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mono delayed status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "clip-mono-delayed") || !strings.Contains(rec.Body.String(), "Delayed Mono") {
+		t.Fatalf("expected delayed mono clip in response, got %s", rec.Body.String())
+	}
+	if clipsCalls.Load() < 2 {
+		t.Fatalf("expected WaitForClipsReady to poll /__api/clips at least twice, got %d", clipsCalls.Load())
+	}
+}

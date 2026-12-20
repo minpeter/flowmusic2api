@@ -504,7 +504,9 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 			_ = s.db.RecordClipOwners(context.WithoutCancel(ctx), output.ClipIDs, account.ID)
 		}
 		emit("clips_loading", "获取歌曲素材信息...", 70)
-		clips, err := s.client.GetClips(ctx, *account, output.ClipIDs)
+		clips, err := s.client.WaitForClipsReady(ctx, *account, output.ClipIDs, time.Now().Add(runtime.PollTimeout), func(stage, msg string) {
+			emit(stage, msg, 65)
+		})
 		if err != nil {
 			return err
 		}
@@ -591,7 +593,9 @@ func (s *StudioService) generateMonoChat(ctx context.Context, req StudioGenerate
 			_ = s.db.RecordClipOwners(context.WithoutCancel(ctx), output.ClipIDs, account.ID)
 		}
 		emit("clips_loading", "获取歌曲素材信息...", 70)
-		clips, err := s.client.GetClips(ctx, *account, output.ClipIDs)
+		clips, err := s.client.WaitForClipsReady(ctx, *account, output.ClipIDs, time.Now().Add(runtime.PollTimeout), func(stage, msg string) {
+			emit(stage, msg, 65)
+		})
 		if err != nil {
 			return err
 		}
@@ -673,9 +677,27 @@ func (s *StudioService) SplitStems(ctx context.Context, clipID string, includeBa
 // DownloadClipAudio opens a proxied upstream audio download stream.
 // The returned cleanup function MUST be called after copying the body.
 func (s *StudioService) DownloadClipAudio(ctx context.Context, clipID, format string) (*http.Response, func(), error) {
+	return s.openPreferredStream(ctx, clipID, func(account domain.Account) (*http.Response, error) {
+		return s.client.DownloadClipAudio(ctx, account, clipID, format)
+	})
+}
+
+// BatchDownloadClips opens a proxied upstream batch-download stream (typically ZIP).
+// The returned cleanup function MUST be called after copying the body.
+func (s *StudioService) BatchDownloadClips(ctx context.Context, clipIDs []string, format string) (*http.Response, func(), error) {
+	var preferredClipID string
+	if len(clipIDs) > 0 {
+		preferredClipID = clipIDs[0]
+	}
+	return s.openPreferredStream(ctx, preferredClipID, func(account domain.Account) (*http.Response, error) {
+		return s.client.BatchDownloadClips(ctx, account, clipIDs, format)
+	})
+}
+
+func (s *StudioService) openPreferredStream(ctx context.Context, preferredClipID string, openFn func(domain.Account) (*http.Response, error)) (*http.Response, func(), error) {
 	var preferredAccountID int64
-	if strings.TrimSpace(clipID) != "" && s.db != nil {
-		if ownerID, ok, err := s.db.GetClipOwner(ctx, clipID); err == nil && ok && ownerID > 0 {
+	if strings.TrimSpace(preferredClipID) != "" && s.db != nil {
+		if ownerID, ok, err := s.db.GetClipOwner(ctx, preferredClipID); err == nil && ok && ownerID > 0 {
 			preferredAccountID = ownerID
 		}
 	}
@@ -691,7 +713,7 @@ func (s *StudioService) DownloadClipAudio(ctx context.Context, clipID, format st
 			}
 			return nil, func() {}, err
 		}
-		resp, err := s.client.DownloadClipAudio(ctx, *account, clipID, format)
+		resp, err := openFn(*account)
 		if err == nil {
 			var once sync.Once
 			cleanup := func() {
@@ -736,20 +758,6 @@ func (s *StudioService) DownloadClipAudio(ctx context.Context, clipID, format st
 		}
 		return nil, func() {}, err
 	}
-}
-
-func (s *StudioService) BatchDownloadClips(ctx context.Context, clipIDs []string, format string) (map[string]any, error) {
-	var out map[string]any
-	var preferredClipID string
-	if len(clipIDs) > 0 {
-		preferredClipID = clipIDs[0]
-	}
-	err := s.withPreferredAccount(ctx, preferredClipID, 2*time.Minute, false, func(account *domain.Account, _ func()) error {
-		var err error
-		out, err = s.client.BatchDownloadClips(ctx, *account, clipIDs, format)
-		return err
-	})
-	return out, err
 }
 
 // UploadAudioAndConfirm uploads reference audio, polls FlowMusic's copyright/vocal

@@ -277,12 +277,46 @@ func (s *Server) handleStudioBatchDownload(w http.ResponseWriter, r *http.Reques
 		writeOpenAIError(w, http.StatusBadRequest, err)
 		return
 	}
-	res, err := s.studio.BatchDownloadClips(r.Context(), req.ClipIDs, req.Format)
+	if len(req.ClipIDs) == 0 {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("clip_ids is required"))
+		return
+	}
+	for _, cid := range req.ClipIDs {
+		if err := validateClipID(cid); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	format := strings.ToLower(strings.TrimSpace(req.Format))
+	switch format {
+	case "", "mp3", "wav", "m4a":
+	default:
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("unsupported audio format %q (allowed: mp3, wav, m4a)", format))
+		return
+	}
+	resp, cleanup, err := s.studio.BatchDownloadClips(r.Context(), req.ClipIDs, format)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadGateway, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": res})
+	defer cleanup()
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "application/zip"
+	}
+	w.Header().Set("Content-Type", ct)
+	if cl := resp.Header.Get("Content-Length"); cl != "" {
+		w.Header().Set("Content-Length", cl)
+	}
+	if !strings.Contains(strings.ToLower(ct), "application/json") {
+		if disp := resp.Header.Get("Content-Disposition"); disp != "" {
+			w.Header().Set("Content-Disposition", disp)
+		} else {
+			w.Header().Set("Content-Disposition", `attachment; filename="clips.zip"`)
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, resp.Body)
 }
 
 func (s *Server) handleStudioUploadAudio(w http.ResponseWriter, r *http.Request) {
