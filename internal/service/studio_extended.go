@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"sort"
 	"strings"
@@ -611,8 +612,47 @@ func (s *StudioService) SetClipPreference(ctx context.Context, clipID string, pr
 func (s *StudioService) GetConversationUsage(ctx context.Context, conversationID string) (any, error) {
 	var out any
 	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
-		var err error
-		out, err = s.client.GetConversationUsage(ctx, *account, conversationID)
+		res, err := s.client.GetConversationUsage(ctx, *account, conversationID)
+		if err == nil {
+			out = res
+			return nil
+		}
+		if status, ok := UpstreamStatusCode(err); ok && (status == http.StatusUnauthorized || status == http.StatusForbidden) {
+			conv, convErr := s.client.GetConversation(ctx, *account, conversationID)
+			if convErr != nil {
+				return err
+			}
+			clipCount := 0
+			if cc, ccErr := s.client.GetConversationClipCount(ctx, *account, conversationID); ccErr == nil {
+				if v, ok := cc["clip_count"].(float64); ok {
+					clipCount = int(v)
+				}
+			}
+			messageCount := 0
+			requestCount := 0
+			if convMap, ok := conv.(map[string]any); ok {
+				if msgs, ok := convMap["messages"].([]any); ok {
+					messageCount = len(msgs)
+					for _, item := range msgs {
+						if m, ok := item.(map[string]any); ok {
+							if strings.EqualFold(strings.TrimSpace(getString(m, "kind")), "request") {
+								requestCount++
+							}
+						}
+					}
+				}
+			}
+			out = map[string]any{
+				"source":                    "derived_from_conversation",
+				"upstream_usage_restricted": true,
+				"conversation_id":           conversationID,
+				"clip_count":                clipCount,
+				"message_count":             messageCount,
+				"request_count":             requestCount,
+				"cost_by_model":             []any{},
+			}
+			return nil
+		}
 		return err
 	})
 	return out, err

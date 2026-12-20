@@ -1028,13 +1028,74 @@ func (s *StudioService) UploadAudioAndConfirm(ctx context.Context, filename, fil
 }
 
 func (s *StudioService) RemoveVocals(ctx context.Context, clipID string, opts map[string]any) (map[string]any, error) {
+	payload := make(map[string]any, len(opts)+1)
+	for k, v := range opts {
+		payload[k] = v
+	}
+
 	var out map[string]any
+	var needStemsFallback bool
 	err := s.withPreferredAccount(ctx, clipID, 2*time.Minute, false, func(account *domain.Account, _ func()) error {
-		var err error
-		out, err = s.client.RemoveVocals(ctx, *account, clipID, opts)
-		return err
+		opID := strings.TrimSpace(getString(payload, "operation_id"))
+		if opID == "" {
+			if clips, clipErr := s.client.GetClips(ctx, *account, []string{clipID}); clipErr == nil && len(clips) > 0 {
+				if cidOp := strings.TrimSpace(clips[0].OperationID); cidOp != "" {
+					payload["operation_id"] = cidOp
+				}
+			}
+		}
+		res, err := s.client.RemoveVocals(ctx, *account, clipID, payload)
+		if err != nil {
+			if shouldFallbackRemoveVocalsToStems(err) {
+				needStemsFallback = true
+				return nil
+			}
+			return err
+		}
+		out = res
+		return nil
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	if !needStemsFallback {
+		return out, nil
+	}
+
+	stems, err := s.SplitStems(ctx, clipID, true)
+	if err != nil {
+		return nil, err
+	}
+	instrumental := make([]StemOutput, 0, len(stems))
+	for _, stem := range stems {
+		if !strings.Contains(strings.ToLower(stem.Name), "vocal") {
+			instrumental = append(instrumental, stem)
+		}
+	}
+	return map[string]any{
+		"clip_id":            clipID,
+		"method":             "stems_fallback",
+		"has_vocals":         false,
+		"instrumental_stems": instrumental,
+		"stems":              stems,
+	}, nil
+}
+
+func shouldFallbackRemoveVocalsToStems(err error) bool {
+	status, ok := UpstreamStatusCode(err)
+	if !ok {
+		return false
+	}
+	switch status {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
+		return true
+	case http.StatusInternalServerError:
+		msg := strings.ToLower(err.Error())
+		return strings.Contains(msg, "unexpected operation type") ||
+			strings.Contains(msg, "operation not found")
+	default:
+		return false
+	}
 }
 
 func (s *StudioService) GetClipTranscription(ctx context.Context, clipID string) (map[string]any, error) {
