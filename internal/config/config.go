@@ -78,6 +78,7 @@ type Config struct {
 	GuestGlobalDailyLimit       int
 	StrictProxy                 bool
 	StrictSecurity              bool
+	AdminPWLESS                 bool
 	EnableVideo                 bool
 	EnableAccountSettingsAPI    bool
 	EnableRealtimeWS            bool
@@ -172,6 +173,7 @@ func Load() Config {
 		GuestGlobalDailyLimit:       getenvInt("FLOWMUSIC_GUEST_GLOBAL_DAILY_LIMIT", 0),
 		StrictProxy:                 getenvBool("FLOWMUSIC_STRICT_PROXY", true),
 		StrictSecurity:              getenvBool("FLOWMUSIC_STRICT_SECURITY", false),
+		AdminPWLESS:                 getenvBool("FLOWMUSIC_ADMIN_PWLESS", false),
 		EnableVideo:                 getenvBool("FLOWMUSIC_ENABLE_VIDEO", false),
 		EnableAccountSettingsAPI:    getenvBool("FLOWMUSIC_ENABLE_ACCOUNT_SETTINGS_API", false),
 		EnableRealtimeWS:            getenvBool("FLOWMUSIC_ENABLE_REALTIME_WS", false),
@@ -190,14 +192,16 @@ func (c Config) ValidateSecurity() error {
 	apiKey := strings.TrimSpace(c.DefaultAPIKey)
 	jwtSecret := strings.TrimSpace(c.AdminJWTSecret)
 
-	if pass == "" || strings.EqualFold(pass, "admin") || strings.EqualFold(pass, "change-me") || (strings.EqualFold(user, "admin") && pass == "admin") || len(pass) < 8 {
-		return fmt.Errorf("FLOWMUSIC_STRICT_SECURITY=true: refuse weak or default FLOWMUSIC_ADMIN_PASSWORD (must be >= 8 chars and not default)")
+	if !c.AdminPWLESS {
+		if pass == "" || strings.EqualFold(pass, "admin") || strings.EqualFold(pass, "change-me") || (strings.EqualFold(user, "admin") && pass == "admin") || len(pass) < 8 {
+			return fmt.Errorf("FLOWMUSIC_STRICT_SECURITY=true: refuse weak or default FLOWMUSIC_ADMIN_PASSWORD (must be >= 8 chars and not default)")
+		}
+		if jwtSecret == "" || jwtSecret == "flowmusic2api-dev-secret" || strings.EqualFold(jwtSecret, "change-me") || len(jwtSecret) < 16 {
+			return fmt.Errorf("FLOWMUSIC_STRICT_SECURITY=true: refuse weak or default FLOWMUSIC_ADMIN_JWT_SECRET (must be >= 16 chars and not default)")
+		}
 	}
 	if apiKey == "" || apiKey == "fm123456" || strings.EqualFold(apiKey, "change-me") || len(apiKey) < 12 {
 		return fmt.Errorf("FLOWMUSIC_STRICT_SECURITY=true: refuse weak or default FLOWMUSIC_DEFAULT_API_KEY (must be >= 12 chars and not default)")
-	}
-	if jwtSecret == "" || jwtSecret == "flowmusic2api-dev-secret" || strings.EqualFold(jwtSecret, "change-me") || len(jwtSecret) < 16 {
-		return fmt.Errorf("FLOWMUSIC_STRICT_SECURITY=true: refuse weak or default FLOWMUSIC_ADMIN_JWT_SECRET (must be >= 16 chars and not default)")
 	}
 	return nil
 }

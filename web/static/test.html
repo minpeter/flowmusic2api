@@ -939,9 +939,9 @@ function setWorkspace(name) {
 
 async function initKeyFromAdminIfAvailable() {
   const adminToken = localStorage.getItem('adminToken');
-  if (!adminToken) return;
   try {
-    const r = await fetch('/api/admin/config', { headers: { Authorization: 'Bearer ' + adminToken } });
+    const headers = adminToken ? { Authorization: 'Bearer ' + adminToken } : {};
+    const r = await fetch('/api/admin/config', { headers });
     if (!r.ok) return;
     const d = await r.json();
     const key = d?.config?.api_key || d?.api_key || '';

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -22,6 +23,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 )
+
+type adminContextKey struct{}
 
 type Server struct {
 	cfg                 config.Config
@@ -81,7 +84,7 @@ func (s *Server) Handler() http.Handler {
 	r.Use(securityHeadersMiddleware)
 
 	r.Get("/", s.handleRoot)
-	r.Get("/login", s.servePage("login.html"))
+	r.Get("/login", s.handleLoginPage)
 	r.Get("/manage", s.servePage("manage.html"))
 	r.Get("/test", s.servePage("test.html"))
 	r.Get("/favicon.ico", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
@@ -262,6 +265,10 @@ func (s *Server) hasValidAPIKey(r *http.Request) bool {
 }
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AdminPWLESS {
+		http.Redirect(w, r, "/manage", http.StatusFound)
+		return
+	}
 	if !s.cfg.EnableGuest {
 		http.Redirect(w, r, "/login", http.StatusFound)
 		return
@@ -272,6 +279,14 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.servePage("guest.html")(w, r)
+}
+
+func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AdminPWLESS {
+		http.Redirect(w, r, "/manage", http.StatusFound)
+		return
+	}
+	s.servePage("login.html")(w, r)
 }
 
 func (s *Server) guestTrialEnabled(r *http.Request) bool {
@@ -386,6 +401,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) adminAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.AdminPWLESS {
+			ctx := context.WithValue(r.Context(), adminContextKey{}, "pwless-admin")
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
 		token := bearerToken(r)
 		if token == "" || !s.verifyAdminToken(token) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
@@ -422,7 +442,10 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"app": s.cfg.AppName, "database_driver": s.cfg.DatabaseDriver, "storage_dir": s.cfg.CacheDir,
+		"app":             s.cfg.AppName,
+		"database_driver": s.cfg.DatabaseDriver,
+		"storage_dir":     s.cfg.CacheDir,
+		"admin_pwless":    s.cfg.AdminPWLESS,
 	})
 }
 

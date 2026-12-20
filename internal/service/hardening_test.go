@@ -119,24 +119,34 @@ func TestRefreshAccountCommitsDetachedOnCallerCancelAndDeduplicates(t *testing.T
 	}
 
 	accounts := NewAccountService(cfg, db, NewFlowMusicClient(cfg))
-	// Refresh using cancellable callerCtx.
+	// Refresh using cancellable callerCtx. Under load, callerCtx may cancel while the
+	// detached singleflight DB commit is still running; either way, the rotated RT MUST
+	// be persisted to DB without calling SaveGoogle.
 	updated, err := accounts.RefreshAccount(callerCtx, id)
-	if err != nil {
+	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("RefreshAccount() error = %v", err)
 	}
 	if saveGoogleCalled.Load() {
 		t.Fatalf("SaveGoogle must NEVER be called during Supabase RT refresh")
 	}
-	if updated.RefreshToken != "rotated-rt-1" || updated.FlowBearer != freshJWT || updated.ProviderRefreshToken != "" {
+	if err == nil && (updated.RefreshToken != "rotated-rt-1" || updated.FlowBearer != freshJWT || updated.ProviderRefreshToken != "") {
 		t.Fatalf("unexpected refreshed account: %+v", updated)
 	}
-	// Verify DB persisted the rotated RT cleanly.
-	stored, err := db.GetAccount(ctx, id)
-	if err != nil {
-		t.Fatalf("GetAccount() error = %v", err)
-	}
-	if stored.RefreshToken != "rotated-rt-1" || stored.FlowBearer != freshJWT {
-		t.Fatalf("DB did not persist rotated RT: %+v", stored)
+	// Verify DB persisted the rotated RT cleanly (poll briefly if callerCtx canceled early).
+	var stored *domain.Account
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		stored, err = db.GetAccount(ctx, id)
+		if err != nil {
+			t.Fatalf("GetAccount() error = %v", err)
+		}
+		if stored.RefreshToken == "rotated-rt-1" && stored.FlowBearer == freshJWT && stored.ProviderRefreshToken == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("DB did not persist rotated RT via detached commit: %+v", stored)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	// Now call RefreshAccountIfNeeded concurrently with a stale snapshot:

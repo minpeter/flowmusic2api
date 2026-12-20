@@ -425,3 +425,127 @@ func TestHTTPDirectLyria4Dispatch(t *testing.T) {
 		t.Fatalf("unexpected collapsed intents: %#v", sawIntents)
 	}
 }
+
+func TestAdminPWLESSMode(t *testing.T) {
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. Default mode (AdminPWLESS=false): / -> /login, /api/tokens -> 401, weak admin password rejected.
+	defaultRig := newHTTPTestRig(t, func(cfg *config.Config) {
+		cfg.AdminPWLESS = false
+		cfg.EnableGuest = false
+	})
+	t.Cleanup(defaultRig.Server.Close)
+
+	rootResp, err := noRedirectClient.Get(defaultRig.Server.URL + "/")
+	if err != nil {
+		t.Fatalf("GET / (default) error = %v", err)
+	}
+	_ = rootResp.Body.Close()
+	if rootResp.StatusCode != http.StatusFound || rootResp.Header.Get("Location") != "/login" {
+		t.Fatalf("GET / (default) = %d Location=%q, want 302 /login", rootResp.StatusCode, rootResp.Header.Get("Location"))
+	}
+
+	unauthTokens := doJSONRequest(t, http.MethodGet, defaultRig.Server.URL+"/api/tokens", "", nil)
+	if unauthTokens.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/tokens (default, no auth) = %d, want 401", unauthTokens.Code)
+	}
+
+	weakDefaultCfg := config.Config{
+		StrictSecurity:       true,
+		AdminPWLESS:          false,
+		DefaultAdminUser:     "admin",
+		DefaultAdminPassword: "admin",
+		DefaultAPIKey:        "fm_live_strong_api_key_0123456789abcdef",
+		AdminJWTSecret:       "jwt_secret_0123456789abcdef0123456789abcdef",
+	}
+	if err := weakDefaultCfg.ValidateSecurity(); err == nil {
+		t.Fatalf("ValidateSecurity() with AdminPWLESS=false allowed weak admin password")
+	}
+
+	// 2. PWLESS mode (AdminPWLESS=true): / and /login -> /manage, /api/* open, /v1/* + /tmp/* + flags intact.
+	pwlessRig := newHTTPTestRig(t, func(cfg *config.Config) {
+		cfg.AdminPWLESS = true
+		cfg.EnableGuest = false
+		cfg.EnableVideo = false
+		cfg.EnableAccountSettingsAPI = false
+	})
+	t.Cleanup(pwlessRig.Server.Close)
+
+	for _, path := range []string{"/", "/login"} {
+		resp, err := noRedirectClient.Get(pwlessRig.Server.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s (pwless) error = %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/manage" {
+			t.Fatalf("GET %s (pwless) = %d Location=%q, want 302 /manage", path, resp.StatusCode, resp.Header.Get("Location"))
+		}
+	}
+
+	pwlessTokens := doJSONRequest(t, http.MethodGet, pwlessRig.Server.URL+"/api/tokens", "", nil)
+	if pwlessTokens.Code != http.StatusOK {
+		t.Fatalf("GET /api/tokens (pwless, no auth) = %d, want 200; body=%s", pwlessTokens.Code, pwlessTokens.Body.String())
+	}
+
+	sysInfoResp := doJSONRequest(t, http.MethodGet, pwlessRig.Server.URL+"/api/system/info", "", nil)
+	if sysInfoResp.Code != http.StatusOK {
+		t.Fatalf("GET /api/system/info (pwless) = %d, want 200", sysInfoResp.Code)
+	}
+	var sysInfo struct {
+		AdminPWLESS bool `json:"admin_pwless"`
+	}
+	decodeResponse(t, sysInfoResp, &sysInfo)
+	if !sysInfo.AdminPWLESS {
+		t.Fatalf("GET /api/system/info admin_pwless = false, want true")
+	}
+
+	// /v1/* still requires API key, feature flags and /tmp/* auth stay intact.
+	noKeyAliases := doJSONRequest(t, http.MethodGet, pwlessRig.Server.URL+"/v1/models/aliases", "", nil)
+	if noKeyAliases.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /v1/models/aliases (pwless, no key) = %d, want 401", noKeyAliases.Code)
+	}
+	validKeyAliases := doJSONRequest(t, http.MethodGet, pwlessRig.Server.URL+"/v1/models/aliases", "test-api-key", nil)
+	if validKeyAliases.Code != http.StatusOK {
+		t.Fatalf("GET /v1/models/aliases (pwless, valid key) = %d, want 200", validKeyAliases.Code)
+	}
+	videoResp := doJSONRequest(t, http.MethodPost, pwlessRig.Server.URL+"/v1/video/generate", "test-api-key", map[string]any{"prompt": "blocked"})
+	if videoResp.Code != http.StatusForbidden {
+		t.Fatalf("POST /v1/video/generate (pwless) = %d, want 403", videoResp.Code)
+	}
+	settingsResp := doJSONRequest(t, http.MethodGet, pwlessRig.Server.URL+"/v1/account/settings", "test-api-key", nil)
+	if settingsResp.Code != http.StatusForbidden {
+		t.Fatalf("GET /v1/account/settings (pwless) = %d, want 403", settingsResp.Code)
+	}
+	tmpResp := doJSONRequest(t, http.MethodGet, pwlessRig.Server.URL+"/tmp/", "", nil)
+	if tmpResp.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /tmp/ (pwless, no auth) = %d, want 401", tmpResp.Code)
+	}
+
+	// ValidateSecurity() in PWLESS mode skips admin password/JWT check but STILL enforces strong API key.
+	pwlessStrongAPIKey := config.Config{
+		StrictSecurity:       true,
+		AdminPWLESS:          true,
+		DefaultAdminUser:     "admin",
+		DefaultAdminPassword: "admin",
+		AdminJWTSecret:       "flowmusic2api-dev-secret",
+		DefaultAPIKey:        "fm_live_strong_api_key_0123456789abcdef",
+	}
+	if err := pwlessStrongAPIKey.ValidateSecurity(); err != nil {
+		t.Fatalf("ValidateSecurity() with AdminPWLESS=true and strong API key returned error: %v", err)
+	}
+	pwlessWeakAPIKey := config.Config{
+		StrictSecurity:       true,
+		AdminPWLESS:          true,
+		DefaultAdminUser:     "admin",
+		DefaultAdminPassword: "admin",
+		AdminJWTSecret:       "flowmusic2api-dev-secret",
+		DefaultAPIKey:        "fm123456",
+	}
+	if err := pwlessWeakAPIKey.ValidateSecurity(); err == nil {
+		t.Fatalf("ValidateSecurity() with AdminPWLESS=true allowed default weak API key")
+	}
+}
