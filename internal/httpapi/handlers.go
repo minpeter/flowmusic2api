@@ -629,22 +629,50 @@ func buildFlowMusicModels(includeAliases bool) []map[string]any {
 	modelDefs := domain.GenerationModels()
 	models := make([]map[string]any, 0, len(modelDefs))
 	for _, model := range modelDefs {
-		models = append(models, map[string]any{
-			"id":          model.ID,
-			"object":      "model",
-			"name":        model.Name,
-			"description": model.Description,
-		})
+		entry := map[string]any{
+			"id":                   model.ID,
+			"object":               "model",
+			"name":                 model.Name,
+			"description":          model.Description,
+			"upstream_model":       model.SelectedModel,
+			"agent_mode":           model.FlowMusicModelName,
+			"direct":               model.Direct,
+			"is_default":           model.IsDefault,
+			"max_duration_seconds": model.MaxDurationSeconds,
+			"max_upload_bytes":     model.MaxUploadBytes,
+			"sample_rate_hz":       model.SampleRateHz,
+			"output_formats":       model.OutputFormats,
+			"capabilities":         model.Capabilities,
+		}
+		models = append(models, entry)
 	}
 	if includeAliases {
 		for _, model := range modelDefs {
 			for _, alias := range model.Aliases {
 				models = append(models, map[string]any{
-					"id":          alias,
-					"object":      "model",
-					"description": "Alias of " + model.ID,
-					"is_alias":    true,
-					"target":      model.ID,
+					"id":                   alias,
+					"object":               "model",
+					"description":          "Alias of " + model.ID,
+					"is_alias":             true,
+					"target":               model.ID,
+					"upstream_model":       model.SelectedModel,
+					"max_duration_seconds": model.MaxDurationSeconds,
+					"max_upload_bytes":     model.MaxUploadBytes,
+					"sample_rate_hz":       model.SampleRateHz,
+				})
+			}
+			for _, alias := range model.DeprecatedAliases {
+				models = append(models, map[string]any{
+					"id":                   alias,
+					"object":               "model",
+					"description":          "Deprecated alias of " + model.ID + " (retired upstream model; prefer lyria-4 or " + model.ID + ")",
+					"is_alias":             true,
+					"deprecated":           true,
+					"target":               model.ID,
+					"upstream_model":       model.SelectedModel,
+					"max_duration_seconds": model.MaxDurationSeconds,
+					"max_upload_bytes":     model.MaxUploadBytes,
+					"sample_rate_hz":       model.SampleRateHz,
 				})
 			}
 		}
@@ -765,18 +793,36 @@ func isLyria4DirectModel(modelID string) bool {
 
 func (s *Server) handleAudioGenerations(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Model    string        `json:"model"`
-		Prompt   string        `json:"prompt"`
-		Input    string        `json:"input"`
-		Messages []chatMessage `json:"messages"`
+		Model            string           `json:"model"`
+		Prompt           string           `json:"prompt"`
+		Input            string           `json:"input"`
+		Messages         []chatMessage    `json:"messages"`
+		Mode             string           `json:"mode,omitempty"`
+		Protocol         string           `json:"protocol,omitempty"`
+		ConversationID   string           `json:"conversation_id,omitempty"`
+		SongPlanID       string           `json:"song_plan_id,omitempty"`
+		Title            string           `json:"title,omitempty"`
+		Lyrics           string           `json:"lyrics,omitempty"`
+		NegativePrompt   string           `json:"negative_prompt,omitempty"`
+		BPM              int              `json:"bpm,omitempty"`
+		DurationSeconds  int              `json:"duration_seconds,omitempty"`
+		DurationS        *float64         `json:"duration_s,omitempty"`
+		Instrumental     bool             `json:"instrumental,omitempty"`
+		Seed             *int64           `json:"seed,omitempty"`
+		PromptStrength   *float64         `json:"prompt_strength,omitempty"`
+		ImageID          string           `json:"image_id,omitempty"`
+		ReferenceClipIDs []string         `json:"reference_clip_ids,omitempty"`
+		RegionEdits      []svc.RegionEdit `json:"region_edits,omitempty"`
+		Instruction      string           `json:"instruction,omitempty"`
+		MaxCredits       *int             `json:"max_credits,omitempty"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, err)
 		return
 	}
 	prompt := firstNonEmpty(sanitizeGenerationPrompt(req.Prompt), sanitizeGenerationPrompt(req.Input), extractPrompt(req.Messages))
-	if prompt == "" {
-		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("prompt, input, or messages is required"))
+	if prompt == "" && strings.TrimSpace(req.Lyrics) == "" && strings.TrimSpace(req.SongPlanID) == "" && len(req.ReferenceClipIDs) == 0 {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("prompt, input, lyrics, song_plan_id, or messages is required"))
 		return
 	}
 	model, err := normalizeGenerationModel(req.Model)
@@ -784,25 +830,66 @@ func (s *Server) handleAudioGenerations(w http.ResponseWriter, r *http.Request) 
 		writeOpenAIError(w, http.StatusBadRequest, err)
 		return
 	}
+	hasStudio := strings.TrimSpace(req.Mode) != "" ||
+		strings.TrimSpace(req.Protocol) != "" ||
+		strings.TrimSpace(req.ConversationID) != "" ||
+		strings.TrimSpace(req.SongPlanID) != "" ||
+		strings.TrimSpace(req.Title) != "" ||
+		strings.TrimSpace(req.Lyrics) != "" ||
+		strings.TrimSpace(req.NegativePrompt) != "" ||
+		strings.TrimSpace(req.Instruction) != "" ||
+		req.BPM > 0 ||
+		req.DurationSeconds > 0 ||
+		req.DurationS != nil ||
+		req.Instrumental ||
+		req.Seed != nil ||
+		req.PromptStrength != nil ||
+		strings.TrimSpace(req.ImageID) != "" ||
+		len(req.ReferenceClipIDs) > 0 ||
+		len(req.RegionEdits) > 0 ||
+		req.MaxCredits != nil
 	var out svc.GenerationOutput
-	if isLyria4DirectModel(model) {
+	if hasStudio || isLyria4DirectModel(model) {
+		mode := strings.TrimSpace(req.Mode)
+		if mode == "" && isLyria4DirectModel(model) {
+			mode = "direct"
+		}
 		out, err = s.studio.GenerateMusic(r.Context(), svc.StudioGenerateRequest{
-			Prompt: prompt,
-			Model:  model,
-			Mode:   "direct",
+			Prompt:           prompt,
+			Model:            model,
+			Mode:             mode,
+			Protocol:         req.Protocol,
+			ConversationID:   req.ConversationID,
+			SongPlanID:       req.SongPlanID,
+			Title:            req.Title,
+			Lyrics:           req.Lyrics,
+			NegativePrompt:   req.NegativePrompt,
+			BPM:              req.BPM,
+			DurationSeconds:  req.DurationSeconds,
+			DurationS:        req.DurationS,
+			Instrumental:     req.Instrumental,
+			Seed:             req.Seed,
+			PromptStrength:   req.PromptStrength,
+			ImageID:          req.ImageID,
+			ReferenceClipIDs: req.ReferenceClipIDs,
+			RegionEdits:      req.RegionEdits,
+			Instruction:      req.Instruction,
+			MaxCredits:       req.MaxCredits,
 		}, nil)
 	} else {
 		out, err = s.generation.Generate(r.Context(), prompt, model)
 	}
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, err)
+		writeStudioError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"created":   time.Now().Unix(),
-		"data":      audioGenerationData(out),
-		"clips":     audioGenerationData(out),
-		"flowmusic": out,
+		"created":         time.Now().Unix(),
+		"model":           model,
+		"conversation_id": out.ConversationID,
+		"data":            audioGenerationData(out),
+		"clips":           audioGenerationData(out),
+		"flowmusic":       out,
 	})
 }
 
@@ -1113,25 +1200,35 @@ type chatCompletionRequest struct {
 	Stream           bool             `json:"stream"`
 	Mode             string           `json:"mode,omitempty"`
 	Protocol         string           `json:"protocol,omitempty"`
+	ConversationID   string           `json:"conversation_id,omitempty"`
+	SongPlanID       string           `json:"song_plan_id,omitempty"`
 	Title            string           `json:"title,omitempty"`
 	Lyrics           string           `json:"lyrics,omitempty"`
+	NegativePrompt   string           `json:"negative_prompt,omitempty"`
 	BPM              int              `json:"bpm,omitempty"`
 	DurationSeconds  int              `json:"duration_seconds,omitempty"`
+	DurationS        *float64         `json:"duration_s,omitempty"`
 	Instrumental     bool             `json:"instrumental,omitempty"`
 	Seed             *int64           `json:"seed,omitempty"`
 	PromptStrength   *float64         `json:"prompt_strength,omitempty"`
 	ImageID          string           `json:"image_id,omitempty"`
 	ReferenceClipIDs []string         `json:"reference_clip_ids,omitempty"`
 	RegionEdits      []svc.RegionEdit `json:"region_edits,omitempty"`
+	Instruction      string           `json:"instruction,omitempty"`
 }
 
 func (r chatCompletionRequest) hasStudioParams() bool {
 	return strings.TrimSpace(r.Mode) != "" ||
 		strings.TrimSpace(r.Protocol) != "" ||
+		strings.TrimSpace(r.ConversationID) != "" ||
+		strings.TrimSpace(r.SongPlanID) != "" ||
 		strings.TrimSpace(r.Title) != "" ||
 		strings.TrimSpace(r.Lyrics) != "" ||
+		strings.TrimSpace(r.NegativePrompt) != "" ||
+		strings.TrimSpace(r.Instruction) != "" ||
 		r.BPM > 0 ||
 		r.DurationSeconds > 0 ||
+		r.DurationS != nil ||
 		r.Instrumental ||
 		r.Seed != nil ||
 		r.PromptStrength != nil ||
@@ -1146,16 +1243,21 @@ func (r chatCompletionRequest) toStudioRequest(prompt, model string) svc.StudioG
 		Model:            model,
 		Mode:             r.Mode,
 		Protocol:         r.Protocol,
+		ConversationID:   r.ConversationID,
+		SongPlanID:       r.SongPlanID,
 		Title:            r.Title,
 		Lyrics:           r.Lyrics,
+		NegativePrompt:   r.NegativePrompt,
 		BPM:              r.BPM,
 		DurationSeconds:  r.DurationSeconds,
+		DurationS:        r.DurationS,
 		Instrumental:     r.Instrumental,
 		Seed:             r.Seed,
 		PromptStrength:   r.PromptStrength,
 		ImageID:          r.ImageID,
 		ReferenceClipIDs: r.ReferenceClipIDs,
 		RegionEdits:      r.RegionEdits,
+		Instruction:      r.Instruction,
 	}
 }
 

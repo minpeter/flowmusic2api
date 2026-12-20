@@ -68,8 +68,8 @@ func (s *Server) handleStudioGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Model = model
-	if strings.TrimSpace(req.Prompt) == "" && strings.TrimSpace(req.Lyrics) == "" && len(req.ReferenceClipIDs) == 0 {
-		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("prompt or lyrics is required"))
+	if strings.TrimSpace(req.Prompt) == "" && strings.TrimSpace(req.Lyrics) == "" && strings.TrimSpace(req.SongPlanID) == "" && len(req.ReferenceClipIDs) == 0 {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("prompt, lyrics, song_plan_id, or reference_clip_ids is required"))
 		return
 	}
 	if req.DryRun {
@@ -123,6 +123,72 @@ func (s *Server) handleStudioGenerate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleStudioWriteSongPlan(w http.ResponseWriter, r *http.Request) {
+	var req svc.StudioSongPlanRequest
+	if err := readJSON(r, &req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.Model != "" {
+		model, err := normalizeGenerationModel(req.Model)
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, err)
+			return
+		}
+		req.Model = model
+	}
+	for _, cid := range req.ReferenceClipIDs {
+		if err := validateClipID(cid); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("reference_clip_ids: %w", err))
+			return
+		}
+	}
+	res, err := s.studio.WriteSongPlan(r.Context(), req)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":         true,
+		"song_plan_id":    res.SongPlanID,
+		"conversation_id": res.ConversationID,
+		"model":           res.Model,
+		"title":           res.Title,
+		"lyrics":          res.Lyrics,
+		"sound_prompt":    res.SoundPrompt,
+		"focus":           res.Focus,
+		"data":            res,
+	})
+}
+
+func (s *Server) handleStudioConvertClipFormat(w http.ResponseWriter, r *http.Request) {
+	clipID := strings.TrimSpace(chi.URLParam(r, "clipID"))
+	if err := validateClipID(clipID); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	var req struct {
+		Format string `json:"format"`
+		Title  string `json:"title,omitempty"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	out, err := s.studio.ConvertClipFormat(r.Context(), clipID, req.Format, req.Title)
+	if err != nil {
+		writeStudioError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"created":         time.Now().Unix(),
+		"conversation_id": out.ConversationID,
+		"data":            audioGenerationData(out),
+		"clips":           audioGenerationData(out),
+		"flowmusic":       out,
+	})
+}
+
 func (s *Server) handleStudioEdit(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		svc.StudioEditRequest
@@ -132,9 +198,21 @@ func (s *Server) handleStudioEdit(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := validateClipID(req.ReferenceClipID); err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("reference_clip_id: %w", err))
+	if strings.TrimSpace(req.ReferenceClipID) == "" && len(req.ReferenceClipIDs) == 0 {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("reference_clip_id or reference_clip_ids is required"))
 		return
+	}
+	if strings.TrimSpace(req.ReferenceClipID) != "" {
+		if err := validateClipID(req.ReferenceClipID); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("reference_clip_id: %w", err))
+			return
+		}
+	}
+	for _, cid := range req.ReferenceClipIDs {
+		if err := validateClipID(cid); err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, fmt.Errorf("reference_clip_ids: %w", err))
+			return
+		}
 	}
 	if req.Model != "" {
 		model, err := normalizeGenerationModel(req.Model)

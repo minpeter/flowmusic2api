@@ -965,12 +965,12 @@ func TestStudioCornerCasesBudgetStatusAndHTMLGuard(t *testing.T) {
 	_, db, handler := newStudioTestServer(t, upstream.URL)
 	seedStudioTestAccount(t, db)
 
-	// 1) dry_run returns credit estimate without hitting upstream
+	// 1) dry_run returns credit estimate without hitting upstream (deprecated lyria-pro resolves to lyria = 5 credits)
 	dryReq := httptest.NewRequest(http.MethodPost, "/v1/music/generate", strings.NewReader(`{"model":"lyria-pro","prompt":"symphony","dry_run":true}`))
 	dryReq.Header.Set("Authorization", "Bearer studio-key")
 	dryRec := httptest.NewRecorder()
 	handler.ServeHTTP(dryRec, dryReq)
-	if dryRec.Code != http.StatusOK || !strings.Contains(dryRec.Body.String(), `"estimated_credits":10`) || upstreamHits.Load() != 0 {
+	if dryRec.Code != http.StatusOK || !strings.Contains(dryRec.Body.String(), `"estimated_credits":5`) || !strings.Contains(dryRec.Body.String(), `"model":"lyria"`) || upstreamHits.Load() != 0 {
 		t.Fatalf("dry_run failed: code=%d hits=%d body=%s", dryRec.Code, upstreamHits.Load(), dryRec.Body.String())
 	}
 
@@ -1008,5 +1008,181 @@ func TestStudioCornerCasesBudgetStatusAndHTMLGuard(t *testing.T) {
 	handler.ServeHTTP(monoRec, monoReq)
 	if !strings.Contains(monoRec.Body.String(), "conv-clarify") || !strings.Contains(monoRec.Body.String(), "What tempo and mood") {
 		t.Fatalf("expected mono clarifying question diagnostics, got %d %s", monoRec.Code, monoRec.Body.String())
+	}
+}
+
+func TestStudioSongPlanConvertEditAndAudioGenerations(t *testing.T) {
+	var mu sync.Mutex
+	var toolCalls []struct {
+		ToolName string
+		Args     map[string]any
+	}
+	var upstreamBase string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/__api/producer/tool-call" || r.URL.Path == "/__api/mono/tool-call":
+			var body struct {
+				Part struct {
+					ToolName string         `json:"tool_name"`
+					Args     map[string]any `json:"args"`
+				} `json:"part"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			toolName := body.Part.ToolName
+			args := body.Part.Args
+			mu.Lock()
+			toolCalls = append(toolCalls, struct {
+				ToolName string
+				Args     map[string]any
+			}{ToolName: toolName, Args: args})
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"conversation_id":"conv-spec","job_id":"job-%s"}`, toolName)
+		case strings.HasPrefix(r.URL.Path, "/__api/messages/job-lyria__write_song_plan/stream"):
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: part\ndata: {\"part\":{\"part_kind\":\"tool-return\",\"tool_name\":\"lyria__write_song_plan\",\"content\":{\"song_plan_id\":\"plan-777\",\"title\":\"Spec Plan\",\"lyrics\":\"[Verse] hello\"}}}\n\ndata: [DONE]\n\n")
+		case strings.HasPrefix(r.URL.Path, "/__api/messages/job-lyria__generate_song/stream"):
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: part\ndata: {\"part\":{\"part_kind\":\"tool-return\",\"tool_name\":\"lyria__generate_song\",\"content\":{\"clip_id\":\"clip-spec-1\"}}}\n\ndata: [DONE]\n\n")
+		case strings.HasPrefix(r.URL.Path, "/__api/messages/job-audio__convert_format/stream"):
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: part\ndata: {\"part\":{\"part_kind\":\"tool-return\",\"tool_name\":\"audio__convert_format\",\"content\":{\"clip_id\":\"clip-spec-wav\"}}}\n\ndata: [DONE]\n\n")
+		case r.URL.Path == "/__api/clips":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"clips":{
+				"clip-spec-1":{"id":"clip-spec-1","title":"Spec Track","audio_url":"%s/spec.mp3","wav_url":"%s/spec.wav","duration":{"status":"completed","value":"42.0"}},
+				"clip-spec-wav":{"id":"clip-spec-wav","title":"Spec Track WAV","audio_url":"%s/spec.mp3","wav_url":"%s/spec.wav","duration":{"status":"completed","value":"42.0"}}
+			}}`, upstreamBase, upstreamBase, upstreamBase, upstreamBase)
+		case r.URL.Path == "/spec.mp3" || r.URL.Path == "/spec.wav":
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = w.Write([]byte("ID3mockaudio"))
+		default:
+			http.Error(w, `{"detail":"not found"}`, http.StatusNotFound)
+		}
+	}))
+	upstreamBase = upstream.URL
+	t.Cleanup(upstream.Close)
+
+	_, db, handler := newStudioTestServer(t, upstream.URL)
+	seedStudioTestAccount(t, db)
+
+	// 1) POST /v1/music/song-plan
+	planReq := httptest.NewRequest(http.MethodPost, "/v1/music/song-plan", strings.NewReader(`{
+		"model":"lyria-4",
+		"prompt":"cinematic synthwave",
+		"duration_s":42.5,
+		"negative_prompt":"heavy drums",
+		"bpm":118
+	}`))
+	planReq.Header.Set("Authorization", "Bearer studio-key")
+	planRec := httptest.NewRecorder()
+	handler.ServeHTTP(planRec, planReq)
+	if planRec.Code != http.StatusOK || !strings.Contains(planRec.Body.String(), `"song_plan_id":"plan-777"`) {
+		t.Fatalf("POST /v1/music/song-plan failed: code=%d body=%s", planRec.Code, planRec.Body.String())
+	}
+
+	// 2) POST /v1/music/generate with song_plan_id skips lyria__write_song_plan and records request_logs
+	genReq := httptest.NewRequest(http.MethodPost, "/v1/music/generate", strings.NewReader(`{
+		"model":"lyria-4",
+		"song_plan_id":"plan-777",
+		"conversation_id":"conv-spec",
+		"prompt_strength":0.85
+	}`))
+	genReq.Header.Set("Authorization", "Bearer studio-key")
+	genRec := httptest.NewRecorder()
+	handler.ServeHTTP(genRec, genReq)
+	if genRec.Code != http.StatusOK || !strings.Contains(genRec.Body.String(), `"clip-spec-1"`) {
+		t.Fatalf("POST /v1/music/generate with song_plan_id failed: code=%d body=%s", genRec.Code, genRec.Body.String())
+	}
+
+	// Verify request_logs entry was written for direct studio generation
+	logs, err := db.GetLogs(context.Background(), 20)
+	if err != nil {
+		t.Fatalf("GetLogs() error = %v", err)
+	}
+	if len(logs) == 0 || logs[0].StatusCode != 200 || logs[0].StatusText != "success" {
+		t.Fatalf("expected successful studio request_logs entry, got %+v", logs)
+	}
+
+	// 3) POST /v1/music/edit with multi-ref + start_s fallback + extend_s > 180 (up to 307s)
+	editReq := httptest.NewRequest(http.MethodPost, "/v1/music/edit", strings.NewReader(`{
+		"edit_mode":"extend",
+		"reference_clip_ids":["clip-a","clip-b"],
+		"start_s":60,
+		"extend_s":240,
+		"negative_prompt":"screeching guitar",
+		"prompt":"smooth outro"
+	}`))
+	editReq.Header.Set("Authorization", "Bearer studio-key")
+	editRec := httptest.NewRecorder()
+	handler.ServeHTTP(editRec, editReq)
+	if editRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/music/edit failed: code=%d body=%s", editRec.Code, editRec.Body.String())
+	}
+
+	// 4) POST /v1/music/clips/{id}/convert
+	convReq := httptest.NewRequest(http.MethodPost, "/v1/music/clips/clip-spec-1/convert", strings.NewReader(`{"format":"wav"}`))
+	convReq.Header.Set("Authorization", "Bearer studio-key")
+	convRec := httptest.NewRecorder()
+	handler.ServeHTTP(convRec, convReq)
+	if convRec.Code != http.StatusOK || !strings.Contains(convRec.Body.String(), `"format":"wav"`) {
+		t.Fatalf("POST /v1/music/clips/{id}/convert failed: code=%d body=%s", convRec.Code, convRec.Body.String())
+	}
+
+	// 5) POST /v1/audio/generations forwards structured studio params (duration_s, negative_prompt, instrumental)
+	audioReq := httptest.NewRequest(http.MethodPost, "/v1/audio/generations", strings.NewReader(`{
+		"model":"lyria-4",
+		"prompt":"lofi beats",
+		"duration_s":35,
+		"negative_prompt":"vocals",
+		"instrumental":true
+	}`))
+	audioReq.Header.Set("Authorization", "Bearer studio-key")
+	audioRec := httptest.NewRecorder()
+	handler.ServeHTTP(audioRec, audioReq)
+	if audioRec.Code != http.StatusOK || !strings.Contains(audioRec.Body.String(), `"clip-spec-1"`) {
+		t.Fatalf("POST /v1/audio/generations structured params failed: code=%d body=%s", audioRec.Code, audioRec.Body.String())
+	}
+
+	// Inspect recorded upstream tool calls
+	mu.Lock()
+	defer mu.Unlock()
+	// Sequence:
+	// [0] song-plan: lyria__write_song_plan (with 42.5s / 43s + avoid: heavy drums + 118 BPM)
+	// [1] generate(song_plan_id): lyria__generate_song (skipped write_song_plan!)
+	// [2] edit(extend): lyria__write_song_plan (with 2 reference_clip_ids, 240s, avoid: screeching guitar)
+	// [3] edit(extend): lyria__generate_song
+	// [4] convert: audio__convert_format
+	// [5] audio/generations: lyria__write_song_plan (with 35s + avoid: vocals + instrumental)
+	// [6] audio/generations: lyria__generate_song
+	if len(toolCalls) != 7 {
+		t.Fatalf("expected 7 tool calls, got %d: %+v", len(toolCalls), toolCalls)
+	}
+	if toolCalls[0].ToolName != "lyria__write_song_plan" || toolCalls[1].ToolName != "lyria__generate_song" {
+		t.Fatalf("expected song_plan_id generate to skip write_song_plan, got %+v", toolCalls[:2])
+	}
+	if gotPlan, _ := toolCalls[1].Args["song_plan_id"].(string); gotPlan != "plan-777" {
+		t.Fatalf("expected song_plan_id=plan-777, got %+v", toolCalls[1].Args)
+	}
+	planIntent, _ := toolCalls[0].Args["user_intent"].(string)
+	if !strings.Contains(planIntent, "avoid: heavy drums") || !strings.Contains(planIntent, "118 bpm") || !strings.Contains(planIntent, "length 0:43") {
+		t.Fatalf("unexpected song-plan user_intent: %q", planIntent)
+	}
+	editRefs, _ := toolCalls[2].Args["reference_clip_ids"].([]any)
+	editRegions, _ := toolCalls[2].Args["region_edits"].([]any)
+	editIntent, _ := toolCalls[2].Args["user_intent"].(string)
+	if len(editRefs) != 2 || len(editRegions) != 1 || !strings.Contains(editIntent, "avoid: screeching guitar") {
+		t.Fatalf("unexpected edit args: refs=%+v regions=%+v intent=%q", editRefs, editRegions, editIntent)
+	}
+	region0, _ := editRegions[0].(map[string]any)
+	if region0["start_s"] != float64(60) || region0["end_s"] != float64(300) {
+		t.Fatalf("expected region_edits[0]={start_s:60,end_s:300}, got %+v", region0)
+	}
+	if toolCalls[4].ToolName != "audio__convert_format" {
+		t.Fatalf("expected audio__convert_format at [4], got %+v", toolCalls[4])
+	}
+	audioIntent, _ := toolCalls[5].Args["user_intent"].(string)
+	if !strings.Contains(audioIntent, "length 0:35") || !strings.Contains(audioIntent, "avoid: vocals") || !strings.Contains(audioIntent, "instrumental") {
+		t.Fatalf("unexpected /v1/audio/generations user_intent: %q", audioIntent)
 	}
 }

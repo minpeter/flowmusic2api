@@ -175,8 +175,9 @@ func (s *Server) Handler() http.Handler {
 		pr.Post("/v1/audio/speech", s.handleAudioGenerations)
 		pr.Post("/v1/music/results", s.handleMusicResults)
 
-		// Studio capabilities: Direct Tool-Call / Mono / Edit / DSP / Recipes / Tools / Upload / Stems / Library / Playlists / Projects / Discover / Conversations / Lyrics / Search / Cover / Veo Video / Settings / RealTime WS
+		// Studio capabilities: Direct Tool-Call / Song Plan / Mono / Edit / DSP / Recipes / Tools / Upload / Stems / Library / Playlists / Projects / Discover / Conversations / Lyrics / Search / Cover / Veo Video / Settings / RealTime WS
 		pr.Post("/v1/music/generate", s.handleStudioGenerate)
+		pr.Post("/v1/music/song-plan", s.handleStudioWriteSongPlan)
 		pr.Post("/v1/music/edit", s.handleStudioEdit)
 		pr.Post("/v1/music/effect", s.handleStudioApplyDSPEffect)
 		pr.Post("/v1/music/recipes/render", s.handleStudioRenderRecipe)
@@ -203,6 +204,7 @@ func (s *Server) Handler() http.Handler {
 		pr.Delete("/v1/music/clips/{clipID}", s.handleStudioDeleteClip)
 		pr.Post("/v1/music/clips/{clipID}/trim", s.handleStudioTrimClip)
 		pr.Post("/v1/music/clips/{clipID}/tempo", s.handleStudioTempoShiftClip)
+		pr.Post("/v1/music/clips/{clipID}/convert", s.handleStudioConvertClipFormat)
 		pr.Post("/v1/music/clips/{clipID}/effect", s.handleStudioClipDSPEffect)
 		pr.Post("/v1/music/clips/{clipID}/modify", s.handleStudioModifyClip)
 		pr.Post("/v1/music/clips/{clipID}/favorite", s.handleStudioFavoriteClip)

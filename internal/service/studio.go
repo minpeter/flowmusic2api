@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -35,10 +37,13 @@ type StudioGenerateRequest struct {
 	Mode             string       `json:"mode"`     // "chat" (default) or "direct" (tool-call)
 	Protocol         string       `json:"protocol"` // "classic" (default) or "mono"
 	ConversationID   string       `json:"conversation_id,omitempty"`
+	SongPlanID       string       `json:"song_plan_id,omitempty"`
 	Title            string       `json:"title,omitempty"`
 	Lyrics           string       `json:"lyrics,omitempty"`
+	NegativePrompt   string       `json:"negative_prompt,omitempty"`
 	BPM              int          `json:"bpm,omitempty"`
 	DurationSeconds  int          `json:"duration_seconds,omitempty"`
+	DurationS        *float64     `json:"duration_s,omitempty"`
 	Instrumental     bool         `json:"instrumental,omitempty"`
 	Seed             *int64       `json:"seed,omitempty"`
 	PromptStrength   *float64     `json:"prompt_strength,omitempty"`
@@ -50,29 +55,84 @@ type StudioGenerateRequest struct {
 	DryRun           bool         `json:"dry_run,omitempty"`
 }
 
-// StudioEditRequest configures Extend / Inpaint-Replace / Cover / Trim / Tempo edits on an existing clip.
+func (r StudioGenerateRequest) effectiveDurationSeconds() int {
+	if r.DurationSeconds > 0 {
+		return r.DurationSeconds
+	}
+	if r.DurationS != nil && !math.IsNaN(*r.DurationS) && !math.IsInf(*r.DurationS, 0) && *r.DurationS > 0 {
+		return int(math.Round(*r.DurationS))
+	}
+	return 0
+}
+
+// StudioSongPlanRequest configures a standalone Lyria 4 lyria__write_song_plan call.
+type StudioSongPlanRequest struct {
+	Prompt           string       `json:"prompt"`
+	Model            string       `json:"model,omitempty"`
+	Protocol         string       `json:"protocol,omitempty"`
+	ConversationID   string       `json:"conversation_id,omitempty"`
+	Title            string       `json:"title,omitempty"`
+	Lyrics           string       `json:"lyrics,omitempty"`
+	NegativePrompt   string       `json:"negative_prompt,omitempty"`
+	BPM              int          `json:"bpm,omitempty"`
+	DurationSeconds  int          `json:"duration_seconds,omitempty"`
+	DurationS        *float64     `json:"duration_s,omitempty"`
+	Instrumental     bool         `json:"instrumental,omitempty"`
+	ReferenceClipIDs []string     `json:"reference_clip_ids,omitempty"`
+	RegionEdits      []RegionEdit `json:"region_edits,omitempty"`
+}
+
+// StudioSongPlanResult captures the structured Lyria 4 song plan returned by lyria__write_song_plan.
+type StudioSongPlanResult struct {
+	SongPlanID     string         `json:"song_plan_id"`
+	ConversationID string         `json:"conversation_id,omitempty"`
+	JobID          string         `json:"job_id,omitempty"`
+	Title          string         `json:"title,omitempty"`
+	Lyrics         string         `json:"lyrics,omitempty"`
+	SoundPrompt    string         `json:"sound_prompt,omitempty"`
+	Focus          string         `json:"focus,omitempty"`
+	Model          string         `json:"model,omitempty"`
+	Plan           map[string]any `json:"plan,omitempty"`
+}
+
+// StudioEditRequest configures Extend / Inpaint-Replace / Cover / Stem / Translate / Modify / Trim / Tempo edits on existing clip(s).
 type StudioEditRequest struct {
-	ReferenceClipID string       `json:"reference_clip_id"`
-	EditMode        string       `json:"edit_mode"` // "extend" | "replace" | "cover" | "trim" | "tempo"
-	Prompt          string       `json:"prompt"`
-	Model           string       `json:"model,omitempty"`
-	Protocol        string       `json:"protocol,omitempty"` // "classic" | "mono"
-	ConversationID  string       `json:"conversation_id,omitempty"`
-	Title           string       `json:"title,omitempty"`
-	Lyrics          string       `json:"lyrics,omitempty"`
-	RegionEdits     []RegionEdit `json:"region_edits,omitempty"`
-	StartS          *float64     `json:"start_s,omitempty"`
-	EndS            *float64     `json:"end_s,omitempty"`
-	Speed           *float64     `json:"speed,omitempty"`
-	Semitones       *float64     `json:"semitones,omitempty"`
-	ExtendFromS     *float64     `json:"extend_from_s,omitempty"`
-	ExtendS         float64      `json:"extend_s,omitempty"`
-	ClipDurationS   float64      `json:"clip_duration_s,omitempty"`
-	PromptStrength  *float64     `json:"prompt_strength,omitempty"`
-	Seed            *int64       `json:"seed,omitempty"`
-	Instruction     string       `json:"instruction,omitempty"`
-	MaxCredits      *int         `json:"max_credits,omitempty"`
-	DryRun          bool         `json:"dry_run,omitempty"`
+	ReferenceClipID  string       `json:"reference_clip_id"`
+	ReferenceClipIDs []string     `json:"reference_clip_ids,omitempty"`
+	EditMode         string       `json:"edit_mode"` // "extend" | "replace" | "cover" | "stem" | "translate" | "modify" | "trim" | "tempo"
+	Prompt           string       `json:"prompt"`
+	NegativePrompt   string       `json:"negative_prompt,omitempty"`
+	Model            string       `json:"model,omitempty"`
+	Protocol         string       `json:"protocol,omitempty"` // "classic" | "mono"
+	ConversationID   string       `json:"conversation_id,omitempty"`
+	Title            string       `json:"title,omitempty"`
+	Lyrics           string       `json:"lyrics,omitempty"`
+	RegionEdits      []RegionEdit `json:"region_edits,omitempty"`
+	StartS           *float64     `json:"start_s,omitempty"`
+	EndS             *float64     `json:"end_s,omitempty"`
+	Speed            *float64     `json:"speed,omitempty"`
+	Semitones        *float64     `json:"semitones,omitempty"`
+	ExtendFromS      *float64     `json:"extend_from_s,omitempty"`
+	ExtendS          float64      `json:"extend_s,omitempty"`
+	ClipDurationS    float64      `json:"clip_duration_s,omitempty"`
+	PromptStrength   *float64     `json:"prompt_strength,omitempty"`
+	Seed             *int64       `json:"seed,omitempty"`
+	Instruction      string       `json:"instruction,omitempty"`
+	MaxCredits       *int         `json:"max_credits,omitempty"`
+	DryRun           bool         `json:"dry_run,omitempty"`
+}
+
+func (r StudioEditRequest) effectiveReferenceClipIDs() []string {
+	ids := make([]string, 0, len(r.ReferenceClipIDs)+1)
+	if id := strings.TrimSpace(r.ReferenceClipID); id != "" {
+		ids = append(ids, id)
+	}
+	for _, id := range r.ReferenceClipIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			ids = appendUnique(ids, trimmed)
+		}
+	}
+	return ids
 }
 
 // DryRunEstimate describes estimated credit cost before making any paid upstream request.
@@ -90,12 +150,8 @@ type DryRunEstimate struct {
 // EstimateMusicCredits returns a conservative credit estimate for pre-spend budgeting.
 func EstimateMusicCredits(model, editMode string) int {
 	switch strings.ToLower(strings.TrimSpace(editMode)) {
-	case "trim", "tempo", "speed":
+	case "trim", "tempo", "speed", "convert":
 		return 0
-	}
-	spec := flowModelSpec(model)
-	if strings.EqualFold(spec.FlowMusicMode, "pro") || strings.Contains(strings.ToLower(model), "pro") {
-		return 10
 	}
 	return 5
 }
@@ -337,17 +393,35 @@ func (s *StudioService) GenerateMusic(ctx context.Context, req StudioGenerateReq
 	if req.DurationSeconds < 0 || req.DurationSeconds > 600 {
 		return GenerationOutput{}, fmt.Errorf("%w: duration_seconds must be between 0 and 600", ErrInvalidInput)
 	}
+	if req.DurationS != nil && (math.IsNaN(*req.DurationS) || math.IsInf(*req.DurationS, 0) || *req.DurationS < 0 || *req.DurationS > 600) {
+		return GenerationOutput{}, fmt.Errorf("%w: duration_s must be between 0 and 600", ErrInvalidInput)
+	}
 	if err := CheckCreditBudget(EstimateMusicCredits(req.Model, ""), req.MaxCredits); err != nil {
 		return GenerationOutput{}, err
 	}
+	spec := flowModelSpec(req.Model)
 	if mode == "" || mode == "chat" {
 		if protocol == "mono" {
 			return s.generateMonoChat(ctx, req, onProgress)
 		}
-		if strings.TrimSpace(req.ConversationID) == "" && len(req.ReferenceClipIDs) == 0 && len(req.RegionEdits) == 0 && req.BPM == 0 && req.DurationSeconds == 0 && !req.Instrumental && req.Seed == nil && req.PromptStrength == nil && req.ImageID == "" && strings.TrimSpace(req.Title) == "" && strings.TrimSpace(req.Lyrics) == "" {
+		if !spec.Direct &&
+			strings.TrimSpace(req.ConversationID) == "" &&
+			strings.TrimSpace(req.SongPlanID) == "" &&
+			strings.TrimSpace(req.NegativePrompt) == "" &&
+			strings.TrimSpace(req.Instruction) == "" &&
+			len(req.ReferenceClipIDs) == 0 &&
+			len(req.RegionEdits) == 0 &&
+			req.BPM == 0 &&
+			req.effectiveDurationSeconds() == 0 &&
+			!req.Instrumental &&
+			req.Seed == nil &&
+			req.PromptStrength == nil &&
+			req.ImageID == "" &&
+			strings.TrimSpace(req.Title) == "" &&
+			strings.TrimSpace(req.Lyrics) == "" {
 			return s.generation.GenerateWithProgress(ctx, req.Prompt, req.Model, onProgress)
 		}
-		// Rich structured fields or explicit conversation_id supplied -> run direct tool-call pipeline automatically!
+		// Rich structured fields, direct model, song_plan_id, or explicit conversation_id -> run direct tool-call pipeline automatically!
 		mode = "direct"
 	}
 	if mode == "direct" || mode == "tool-call" || mode == "tool_call" {
@@ -356,13 +430,109 @@ func (s *StudioService) GenerateMusic(ctx context.Context, req StudioGenerateReq
 	return s.generation.GenerateWithProgress(ctx, req.Prompt, req.Model, onProgress)
 }
 
-// EditMusic runs Extend / Replace (Inpaint) / Cover via Lyria 4 direct tool calls,
+// WriteSongPlan invokes Lyria 4's lyria__write_song_plan directly so callers can inspect or
+// curate the structured song plan before invoking /v1/music/generate with song_plan_id.
+func (s *StudioService) WriteSongPlan(ctx context.Context, req StudioSongPlanRequest) (StudioSongPlanResult, error) {
+	if err := validateRegionEdits(req.RegionEdits); err != nil {
+		return StudioSongPlanResult{}, err
+	}
+	if req.BPM < 0 || req.BPM > 300 {
+		return StudioSongPlanResult{}, fmt.Errorf("%w: bpm must be between 0 and 300", ErrInvalidInput)
+	}
+	if req.DurationSeconds < 0 || req.DurationSeconds > 600 {
+		return StudioSongPlanResult{}, fmt.Errorf("%w: duration_seconds must be between 0 and 600", ErrInvalidInput)
+	}
+	if req.DurationS != nil && (math.IsNaN(*req.DurationS) || math.IsInf(*req.DurationS, 0) || *req.DurationS < 0 || *req.DurationS > 600) {
+		return StudioSongPlanResult{}, fmt.Errorf("%w: duration_s must be between 0 and 600", ErrInvalidInput)
+	}
+	if strings.TrimSpace(req.Prompt) == "" && strings.TrimSpace(req.Lyrics) == "" && len(req.ReferenceClipIDs) == 0 {
+		return StudioSongPlanResult{}, fmt.Errorf("%w: prompt, lyrics, or reference_clip_ids is required", ErrInvalidInput)
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = "lyria-4"
+	}
+	modelSpec := flowModelSpec(model)
+	if !strings.EqualFold(modelSpec.SelectedModel, "Lyria 4") {
+		return StudioSongPlanResult{}, fmt.Errorf("%w: song-plan requires a Lyria 4 model (got %q)", ErrInvalidInput, model)
+	}
+	genReq := StudioGenerateRequest{
+		Prompt:           req.Prompt,
+		Model:            modelSpec.ID,
+		Title:            req.Title,
+		Lyrics:           req.Lyrics,
+		NegativePrompt:   req.NegativePrompt,
+		BPM:              req.BPM,
+		DurationSeconds:  req.DurationSeconds,
+		DurationS:        req.DurationS,
+		Instrumental:     req.Instrumental,
+		ReferenceClipIDs: req.ReferenceClipIDs,
+		RegionEdits:      req.RegionEdits,
+	}
+	refIDs := req.ReferenceClipIDs
+	if refIDs == nil {
+		refIDs = []string{}
+	}
+	regions := make([]map[string]any, 0, len(req.RegionEdits))
+	for _, r := range req.RegionEdits {
+		regions = append(regions, map[string]any{"start_s": r.StartS, "end_s": r.EndS})
+	}
+	planArgs := map[string]any{
+		"user_intent":        buildDirectUserIntent(genReq),
+		"reference_clip_ids": refIDs,
+		"region_edits":       regions,
+	}
+	if strings.TrimSpace(req.Lyrics) != "" && !req.Instrumental {
+		planArgs["lyrics"] = strings.TrimSpace(req.Lyrics)
+	}
+	if strings.TrimSpace(req.Title) != "" {
+		planArgs["title"] = strings.TrimSpace(req.Title)
+	}
+	var preferredClipID string
+	if len(refIDs) > 0 {
+		preferredClipID = refIDs[0]
+	}
+	mono := strings.EqualFold(strings.TrimSpace(req.Protocol), "mono")
+	var out StudioSongPlanResult
+	err := s.withPreferredAccount(ctx, preferredClipID, 2*time.Minute, false, func(account *domain.Account, _ func()) error {
+		convID, jobID, err := s.client.SendToolCall(ctx, *account, strings.TrimSpace(req.ConversationID), "lyria__write_song_plan", planArgs, modelSpec.ID, mono)
+		if err != nil {
+			return err
+		}
+		planRes, err := s.client.StreamToolCallResult(ctx, *account, jobID, nil)
+		if err != nil {
+			return err
+		}
+		if planRes.ConversationID != "" {
+			convID = planRes.ConversationID
+		}
+		if planRes.SongPlanID == "" {
+			return fmt.Errorf("lyria__write_song_plan did not return song_plan_id")
+		}
+		out = StudioSongPlanResult{
+			SongPlanID:     planRes.SongPlanID,
+			ConversationID: convID,
+			JobID:          jobID,
+			Title:          getString(planRes.ReturnContent, "title"),
+			Lyrics:         getString(planRes.ReturnContent, "lyrics"),
+			SoundPrompt:    getString(planRes.ReturnContent, "sound_prompt"),
+			Focus:          getString(planRes.ReturnContent, "focus"),
+			Model:          modelSpec.ID,
+			Plan:           planRes.ReturnContent,
+		}
+		return nil
+	})
+	return out, err
+}
+
+// EditMusic runs Extend / Replace (Inpaint) / Cover / Stem / Translate / Modify via Lyria 4,
 // or 0-credit Trim / TempoShift via audio__apply_effect.
 func (s *StudioService) EditMusic(ctx context.Context, req StudioEditRequest, onProgress ProgressFunc) (GenerationOutput, error) {
-	clipID := strings.TrimSpace(req.ReferenceClipID)
-	if clipID == "" {
-		return GenerationOutput{}, fmt.Errorf("%w: reference_clip_id is required", ErrInvalidInput)
+	refClipIDs := req.effectiveReferenceClipIDs()
+	if len(refClipIDs) == 0 {
+		return GenerationOutput{}, fmt.Errorf("%w: reference_clip_id or reference_clip_ids is required", ErrInvalidInput)
 	}
+	clipID := refClipIDs[0]
 	editMode := strings.ToLower(strings.TrimSpace(req.EditMode))
 	if editMode == "" {
 		editMode = "cover"
@@ -397,18 +567,23 @@ func (s *StudioService) EditMusic(ctx context.Context, req StudioEditRequest, on
 		}
 		return s.TempoShiftClip(ctx, clipID, speed, semitones, req.Title, onProgress)
 	}
+	if editMode == "modify" {
+		modifyPrompt := firstNonEmpty(strings.TrimSpace(req.Prompt), strings.TrimSpace(req.Instruction))
+		return s.ModifyClip(ctx, clipID, modifyPrompt, req.Title, onProgress)
+	}
 	if err := validatePromptStrength(req.PromptStrength); err != nil {
 		return GenerationOutput{}, err
 	}
 	genReq := StudioGenerateRequest{
 		Prompt:           req.Prompt,
+		NegativePrompt:   req.NegativePrompt,
 		Model:            model,
 		Mode:             "direct",
 		Protocol:         req.Protocol,
 		ConversationID:   req.ConversationID,
 		Title:            req.Title,
 		Lyrics:           req.Lyrics,
-		ReferenceClipIDs: []string{clipID},
+		ReferenceClipIDs: refClipIDs,
 		Seed:             req.Seed,
 		Instruction:      req.Instruction,
 		MaxCredits:       req.MaxCredits,
@@ -429,8 +604,8 @@ func (s *StudioService) EditMusic(ctx context.Context, req StudioEditRequest, on
 		genReq.PromptStrength = &strength
 	case "extend":
 		extendS := req.ExtendS
-		if extendS < 0 || extendS > 180 {
-			return GenerationOutput{}, fmt.Errorf("%w: extend_s must be between 0 and 180", ErrInvalidInput)
+		if extendS < 0 || extendS > 307 {
+			return GenerationOutput{}, fmt.Errorf("%w: extend_s must be between 0 and 307", ErrInvalidInput)
 		}
 		if extendS == 0 {
 			extendS = 30
@@ -441,6 +616,11 @@ func (s *StudioService) EditMusic(ctx context.Context, req StudioEditRequest, on
 				return GenerationOutput{}, fmt.Errorf("%w: extend_from_s must be >= 0", ErrInvalidInput)
 			}
 			startS = *req.ExtendFromS
+		} else if req.StartS != nil {
+			if *req.StartS < 0 {
+				return GenerationOutput{}, fmt.Errorf("%w: start_s must be >= 0", ErrInvalidInput)
+			}
+			startS = *req.StartS
 		} else if req.ClipDurationS > 2 {
 			startS = req.ClipDurationS - 2
 		}
@@ -459,8 +639,32 @@ func (s *StudioService) EditMusic(ctx context.Context, req StudioEditRequest, on
 			strength = 0.01
 		}
 		genReq.PromptStrength = &strength
+	case "stem", "replace_stem", "isolate_stem":
+		if strings.TrimSpace(genReq.Instruction) == "" {
+			genReq.Instruction = firstNonEmpty(strings.TrimSpace(req.Prompt), "Edit the requested stem while preserving the rest of the arrangement")
+		}
+		if len(req.RegionEdits) > 0 {
+			if err := validateRegionEdits(req.RegionEdits); err != nil {
+				return GenerationOutput{}, err
+			}
+			genReq.RegionEdits = req.RegionEdits
+		}
+		strength := 0.85
+		if req.PromptStrength != nil {
+			strength = *req.PromptStrength
+		}
+		genReq.PromptStrength = &strength
+	case "translate", "translate_lyrics":
+		if strings.TrimSpace(genReq.Instruction) == "" {
+			genReq.Instruction = firstNonEmpty(strings.TrimSpace(req.Prompt), "Translate vocals while preserving the original melody, arrangement, and vocal energy")
+		}
+		strength := 0.8
+		if req.PromptStrength != nil {
+			strength = *req.PromptStrength
+		}
+		genReq.PromptStrength = &strength
 	default:
-		return GenerationOutput{}, fmt.Errorf("%w: unsupported edit_mode %q (allowed: extend, replace, cover, trim, tempo)", ErrInvalidInput, req.EditMode)
+		return GenerationOutput{}, fmt.Errorf("%w: unsupported edit_mode %q (allowed: extend, replace, cover, stem, translate, modify, trim, tempo)", ErrInvalidInput, req.EditMode)
 	}
 	return s.generateDirectToolCall(ctx, genReq, strings.EqualFold(req.Protocol, "mono"), onProgress)
 }
@@ -473,18 +677,105 @@ func buildDirectUserIntent(req StudioGenerateRequest) string {
 	if req.BPM > 0 {
 		parts = append(parts, fmt.Sprintf("%d bpm", req.BPM))
 	}
-	if req.DurationSeconds > 0 {
-		mins := req.DurationSeconds / 60
-		secs := req.DurationSeconds % 60
+	if dur := req.effectiveDurationSeconds(); dur > 0 {
+		mins := dur / 60
+		secs := dur % 60
 		parts = append(parts, fmt.Sprintf("length %d:%02d", mins, secs))
 	}
 	if req.Instrumental {
 		parts = append(parts, "instrumental, no vocals")
 	}
+	if neg := collapsePromptWhitespace(req.NegativePrompt); neg != "" {
+		parts = append(parts, fmt.Sprintf("avoid: %s", neg))
+	}
 	if len(parts) == 0 {
+		if strings.TrimSpace(req.Lyrics) != "" && !req.Instrumental {
+			return "A song with these lyrics"
+		}
 		return "uplifting studio instrumental"
 	}
 	return strings.Join(parts, ", ")
+}
+
+func (s *StudioService) startStudioRequestLog(ctx context.Context, operation string, req StudioGenerateRequest) (int64, []byte, time.Time) {
+	start := time.Now()
+	reqPayload, _ := json.Marshal(map[string]any{
+		"prompt":           req.Prompt,
+		"model":            req.Model,
+		"mode":             req.Mode,
+		"protocol":         req.Protocol,
+		"song_plan_id":     req.SongPlanID,
+		"duration_seconds": req.effectiveDurationSeconds(),
+		"bpm":              req.BPM,
+		"instrumental":     req.Instrumental,
+		"reference_clips":  len(req.ReferenceClipIDs),
+	})
+	if s.db == nil {
+		return 0, reqPayload, start
+	}
+	logID, _ := s.db.CreateRequestLog(ctx, domain.RequestLog{
+		Operation:   operation,
+		RequestBody: string(reqPayload),
+		StatusCode:  102,
+		StatusText:  "running",
+		Progress:    1,
+	})
+	return logID, reqPayload, start
+}
+
+func (s *StudioService) finishStudioRequestLog(ctx context.Context, logID int64, accountID int64, reqPayload []byte, start time.Time, out GenerationOutput, err error) {
+	if s.db == nil || logID <= 0 {
+		return
+	}
+	writeCtx := ctx
+	var cancel context.CancelFunc
+	if ctx.Err() != nil {
+		writeCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+	}
+	var accPtr *int64
+	if accountID > 0 {
+		id := accountID
+		accPtr = &id
+	}
+	if err != nil {
+		errText := err.Error()
+		resp, _ := json.Marshal(map[string]any{"error": errText})
+		statusCode := 500
+		statusText := "failed"
+		if errors.Is(err, context.Canceled) {
+			statusCode = 499
+			statusText = "canceled"
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			statusCode = 504
+			statusText = "timeout"
+		} else if code, ok := UpstreamStatusCode(err); ok {
+			statusCode = code
+		}
+		_ = s.db.UpdateRequestLog(writeCtx, logID, domain.RequestLog{
+			AccountID:       accPtr,
+			RequestBody:     string(reqPayload),
+			ResponseBody:    string(resp),
+			ResponseExcerpt: truncate(string(resp), 2048),
+			StatusCode:      statusCode,
+			DurationMS:      time.Since(start).Milliseconds(),
+			StatusText:      statusText,
+			Progress:        100,
+			ErrorSummary:    errText,
+		})
+		return
+	}
+	respPayload, _ := json.Marshal(out)
+	_ = s.db.UpdateRequestLog(writeCtx, logID, domain.RequestLog{
+		AccountID:       accPtr,
+		RequestBody:     string(reqPayload),
+		ResponseBody:    string(respPayload),
+		ResponseExcerpt: truncate(string(respPayload), 2048),
+		StatusCode:      200,
+		DurationMS:      time.Since(start).Milliseconds(),
+		StatusText:      "success",
+		Progress:        100,
+	})
 }
 
 func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGenerateRequest, mono bool, onProgress ProgressFunc) (GenerationOutput, error) {
@@ -506,6 +797,7 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 	emit("started", "直调模式（Tool-Call）音乐生成已启动", 0)
 	modelSpec := flowModelSpec(req.Model)
 	isLyria4 := strings.EqualFold(modelSpec.SelectedModel, "Lyria 4")
+	logID, reqPayload, logStart := s.startStudioRequestLog(ctx, "music.generate.direct", req)
 
 	var output GenerationOutput
 	var rawClips []ClipResult
@@ -532,51 +824,59 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 
 		userIntent := buildDirectUserIntent(req)
 		if isLyria4 {
-			// Step 1: lyria__write_song_plan
-			emit("planning", "直调 lyria__write_song_plan 生成歌曲方案...", 15)
-			refIDs := req.ReferenceClipIDs
-			if refIDs == nil {
-				refIDs = []string{}
-			}
-			regions := make([]map[string]any, 0, len(req.RegionEdits))
-			for _, r := range req.RegionEdits {
-				regions = append(regions, map[string]any{"start_s": r.StartS, "end_s": r.EndS})
-			}
-			planArgs := map[string]any{
-				"user_intent":        userIntent,
-				"reference_clip_ids": refIDs,
-				"region_edits":       regions,
-			}
-			if strings.TrimSpace(req.Lyrics) != "" {
-				planArgs["lyrics"] = strings.TrimSpace(req.Lyrics)
-			}
-			if strings.TrimSpace(req.Title) != "" {
-				planArgs["title"] = strings.TrimSpace(req.Title)
-			}
-			convID, planJobID, err := s.client.SendToolCall(ctx, *account, activeConvID, "lyria__write_song_plan", planArgs, req.Model, mono)
-			if err != nil {
-				stopIfCanceled(err)
-				return err
-			}
-			if convID != "" {
-				activeConvID = convID
-			}
-			planRes, err := s.client.StreamToolCallResult(ctx, *account, planJobID, func(ev ConversationStreamEvent) {
-				for _, m := range ev.ProgressMessages() {
-					emit("planning", m, 25)
+			songPlanID := strings.TrimSpace(req.SongPlanID)
+			var planRes ToolCallStreamResult
+			if songPlanID == "" {
+				// Step 1: lyria__write_song_plan
+				emit("planning", "直调 lyria__write_song_plan 生成歌曲方案...", 15)
+				refIDs := req.ReferenceClipIDs
+				if refIDs == nil {
+					refIDs = []string{}
 				}
-			})
-			if err != nil {
-				stopIfCanceled(err)
-				return err
+				regions := make([]map[string]any, 0, len(req.RegionEdits))
+				for _, r := range req.RegionEdits {
+					regions = append(regions, map[string]any{"start_s": r.StartS, "end_s": r.EndS})
+				}
+				planArgs := map[string]any{
+					"user_intent":        userIntent,
+					"reference_clip_ids": refIDs,
+					"region_edits":       regions,
+				}
+				if strings.TrimSpace(req.Lyrics) != "" && !req.Instrumental {
+					planArgs["lyrics"] = strings.TrimSpace(req.Lyrics)
+				}
+				if strings.TrimSpace(req.Title) != "" {
+					planArgs["title"] = strings.TrimSpace(req.Title)
+				}
+				convID, planJobID, err := s.client.SendToolCall(ctx, *account, activeConvID, "lyria__write_song_plan", planArgs, req.Model, mono)
+				if err != nil {
+					stopIfCanceled(err)
+					return err
+				}
+				if convID != "" {
+					activeConvID = convID
+				}
+				planRes, err = s.client.StreamToolCallResult(ctx, *account, planJobID, func(ev ConversationStreamEvent) {
+					for _, m := range ev.ProgressMessages() {
+						emit("planning", m, 25)
+					}
+				})
+				if err != nil {
+					stopIfCanceled(err)
+					return err
+				}
+				if planRes.ConversationID != "" {
+					activeConvID = planRes.ConversationID
+				}
+				songPlanID = strings.TrimSpace(planRes.SongPlanID)
+				if songPlanID == "" {
+					return fmt.Errorf("lyria__write_song_plan did not return song_plan_id")
+				}
 			}
-			if planRes.ConversationID != "" {
-				activeConvID = planRes.ConversationID
+			emit("generating", fmt.Sprintf("歌曲方案就绪 (%s)，直调 lyria__generate_song...", songPlanID), 35)
+			if s.db != nil && logID > 0 {
+				_ = s.db.UpdateRequestLogProgress(ctx, logID, "generating", 40)
 			}
-			if planRes.SongPlanID == "" {
-				return fmt.Errorf("lyria__write_song_plan did not return song_plan_id")
-			}
-			emit("generating", fmt.Sprintf("歌曲方案就绪 (%s)，直调 lyria__generate_song...", planRes.SongPlanID), 35)
 
 			// Step 2: lyria__generate_song
 			strength := 1.0
@@ -584,7 +884,7 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 				strength = *req.PromptStrength
 			}
 			genArgs := map[string]any{
-				"song_plan_id":    planRes.SongPlanID,
+				"song_plan_id":    songPlanID,
 				"prompt_strength": strength,
 			}
 			if req.Seed != nil {
@@ -621,7 +921,7 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 		} else {
 			// Classic Lyria 3.5 direct tool call: optional lyrics__register -> audio__create_song
 			var lyricsID string
-			if strings.TrimSpace(req.Lyrics) != "" {
+			if strings.TrimSpace(req.Lyrics) != "" && !req.Instrumental {
 				emit("planning", "直调 lyrics__register 注册自定义歌词...", 15)
 				convID, lyrJobID, err := s.client.SendToolCall(ctx, *account, activeConvID, "lyrics__register", map[string]any{
 					"lyrics": strings.TrimSpace(req.Lyrics),
@@ -644,6 +944,9 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 				lyricsID = lyrRes.LyricsID
 			}
 			emit("generating", "直调 audio__create_song 生成歌曲...", 30)
+			if s.db != nil && logID > 0 {
+				_ = s.db.UpdateRequestLogProgress(ctx, logID, "generating", 40)
+			}
 			songArgs := map[string]any{
 				"sound_prompt": userIntent,
 			}
@@ -655,6 +958,9 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 			}
 			if req.Seed != nil {
 				songArgs["seed"] = *req.Seed
+			}
+			if strings.TrimSpace(req.ImageID) != "" {
+				songArgs["image_id"] = strings.TrimSpace(req.ImageID)
 			}
 			convID2, genJobID, err := s.client.SendToolCall(ctx, *account, activeConvID, "audio__create_song", songArgs, req.Model, mono)
 			if err != nil {
@@ -711,13 +1017,16 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 		return nil
 	})
 	if err != nil {
+		s.finishStudioRequestLog(ctx, logID, output.AccountID, reqPayload, logStart, output, err)
 		return output, err
 	}
 	builtClips, err := s.generation.buildClipOutputsParallel(ctx, rawClips, accountProxyURL, runtime.MaxAttempts, emit)
 	if err != nil {
+		s.finishStudioRequestLog(ctx, logID, output.AccountID, reqPayload, logStart, output, err)
 		return output, err
 	}
 	output.Clips = builtClips
+	s.finishStudioRequestLog(ctx, logID, output.AccountID, reqPayload, logStart, output, nil)
 	emit("completed", "直调音乐生成完成", 100)
 	return output, nil
 }
@@ -739,6 +1048,7 @@ func (s *StudioService) generateMonoChat(ctx context.Context, req StudioGenerate
 		defer cancel()
 	}
 	emit("started", "Mono 协议音乐生成任务已启动", 0)
+	logID, reqPayload, logStart := s.startStudioRequestLog(ctx, "music.generate.mono", req)
 	var output GenerationOutput
 	var rawClips []ClipResult
 	var accountProxyURL string
@@ -754,6 +1064,9 @@ func (s *StudioService) generateMonoChat(ctx context.Context, req StudioGenerate
 		output.ConversationID = convID
 		output.JobID = firstNonEmpty(startRes.JobID, convID)
 		emit("streaming", "连接 Mono 持久类型化 SSE 流...", 25)
+		if s.db != nil && logID > 0 {
+			_ = s.db.UpdateRequestLogProgress(ctx, logID, "streaming", 30)
+		}
 		streamRes, err := s.client.StreamMonoConversation(ctx, *account, convID, func(stage, msg string) {
 			emit(stage, msg, 40)
 		})
@@ -809,14 +1122,101 @@ func (s *StudioService) generateMonoChat(ctx context.Context, req StudioGenerate
 		return nil
 	})
 	if err != nil {
+		s.finishStudioRequestLog(ctx, logID, output.AccountID, reqPayload, logStart, output, err)
 		return output, err
 	}
 	builtClips, err := s.generation.buildClipOutputsParallel(ctx, rawClips, accountProxyURL, runtime.MaxAttempts, emit)
 	if err != nil {
+		s.finishStudioRequestLog(ctx, logID, output.AccountID, reqPayload, logStart, output, err)
 		return output, err
 	}
 	output.Clips = builtClips
+	s.finishStudioRequestLog(ctx, logID, output.AccountID, reqPayload, logStart, output, nil)
 	emit("completed", "Mono 音乐生成完成", 100)
+	return output, nil
+}
+
+// ConvertClipFormat invokes FlowMusic's 0-credit audio__convert_format tool to convert a clip
+// into another container format (mp3, wav, m4a, flac, ogg).
+func (s *StudioService) ConvertClipFormat(ctx context.Context, clipID, format, title string) (GenerationOutput, error) {
+	clipID = strings.TrimSpace(clipID)
+	if clipID == "" {
+		return GenerationOutput{}, fmt.Errorf("%w: clip_id is required", ErrInvalidInput)
+	}
+	ext := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(format), "."))
+	switch ext {
+	case "mp3", "wav", "m4a", "flac", "ogg":
+	default:
+		return GenerationOutput{}, fmt.Errorf("%w: unsupported target format %q (allowed: mp3, wav, m4a, flac, ogg)", ErrInvalidInput, format)
+	}
+	runtime := s.generation.effectiveGenerationRuntimeConfig(ctx)
+	if runtime.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, runtime.Timeout)
+		defer cancel()
+	}
+	var output GenerationOutput
+	var rawClips []ClipResult
+	var accountProxyURL string
+	err := s.withPreferredAccount(ctx, clipID, runtime.Timeout, false, func(account *domain.Account, release func()) error {
+		output = GenerationOutput{AccountID: account.ID}
+		accountProxyURL = account.ProxyURL
+		args := map[string]any{
+			"clip_id":       clipID,
+			"output_format": map[string]any{"extension": ext},
+		}
+		if strings.TrimSpace(title) != "" {
+			args["title"] = strings.TrimSpace(title)
+		}
+		convID, jobID, err := s.client.SendToolCall(ctx, *account, "", "audio__convert_format", args, "lyria-4", false)
+		if err != nil {
+			return err
+		}
+		output.ConversationID = convID
+		output.JobID = jobID
+		res, err := s.client.StreamToolCallResult(ctx, *account, jobID, nil)
+		if err != nil {
+			return err
+		}
+		if res.ConversationID != "" {
+			output.ConversationID = res.ConversationID
+		}
+		output.RawEvents = res.RawEvents
+		output.OperationIDs = res.OperationIDs
+		for _, cid := range res.ClipIDs {
+			if cid != "" && cid != clipID {
+				output.ClipIDs = appendUnique(output.ClipIDs, cid)
+			}
+		}
+		if len(output.ClipIDs) == 0 && len(output.OperationIDs) > 0 {
+			clipIDs, err := s.client.PollClipsWithProgress(ctx, *account, output.OperationIDs, time.Now().Add(runtime.PollTimeout), nil)
+			if err != nil {
+				return err
+			}
+			output.ClipIDs = clipIDs
+		}
+		if len(output.ClipIDs) == 0 {
+			return fmt.Errorf("audio__convert_format completed without result_clip_id")
+		}
+		if s.db != nil {
+			_ = s.db.RecordClipOwners(context.WithoutCancel(ctx), output.ClipIDs, account.ID)
+		}
+		clips, err := s.client.WaitForClipsReady(ctx, *account, output.ClipIDs, time.Now().Add(runtime.PollTimeout), nil)
+		if err != nil {
+			return err
+		}
+		release()
+		rawClips = clips
+		return nil
+	})
+	if err != nil {
+		return output, err
+	}
+	builtClips, err := s.generation.buildClipOutputsParallel(ctx, rawClips, accountProxyURL, runtime.MaxAttempts, nil)
+	if err != nil {
+		return output, err
+	}
+	output.Clips = builtClips
 	return output, nil
 }
 

@@ -21,10 +21,18 @@ func TestGenerationModelsUseAllowedFlowMusicModes(t *testing.T) {
 
 func TestResolveGenerationModelLyria35Aliases(t *testing.T) {
 	tests := map[string]string{
-		"lyria":       "lyria",
-		"lyria-3.5":   "lyria",
-		"lyria-pro":   "lyria-pro",
-		"lyria-3-pro": "lyria-pro",
+		"":                 "lyria-4",
+		"lyria":            "lyria",
+		"lyria-3.5":        "lyria",
+		"lyria-fast":       "lyria-fast",
+		"lyria-3.5-fast":   "lyria-fast",
+		"lyria-direct":     "lyria-direct",
+		"lyria-3.5-direct": "lyria-direct",
+		// Deprecated Lyria 3 Pro aliases resolve to active Lyria 3.5 equivalents.
+		"lyria-pro":        "lyria",
+		"lyria-3-pro":      "lyria",
+		"lyria-pro-fast":   "lyria-fast",
+		"lyria-pro-direct": "lyria-direct",
 	}
 	for input, wantID := range tests {
 		got, ok := ResolveGenerationModel(input)
@@ -33,12 +41,21 @@ func TestResolveGenerationModelLyria35Aliases(t *testing.T) {
 		}
 	}
 	standard, _ := ResolveGenerationModel("lyria")
-	if standard.SelectedModel != "Lyria 3.5" {
-		t.Fatalf("lyria selected_model = %q, want Lyria 3.5", standard.SelectedModel)
+	if standard.SelectedModel != "Lyria 3.5" || standard.MaxDurationSeconds != 240.0 || standard.MaxUploadBytes != 41943040 {
+		t.Fatalf("lyria spec mismatch: %+v", standard)
 	}
-	pro, _ := ResolveGenerationModel("lyria-pro")
-	if pro.SelectedModel != "Lyria 3 Pro" {
-		t.Fatalf("lyria-pro selected_model = %q, want Lyria 3 Pro", pro.SelectedModel)
+	fast, _ := ResolveGenerationModel("lyria-fast")
+	if fast.SelectedModel != "Lyria 3.5" || fast.FlowMusicModelName != "producer:fast" {
+		t.Fatalf("lyria-fast spec mismatch: %+v", fast)
+	}
+	l4, _ := ResolveGenerationModel("lyria-4")
+	if !l4.IsDefault || l4.MaxDurationSeconds != 307.2 || l4.MaxUploadBytes != 62914560 || l4.SampleRateHz != 48000 {
+		t.Fatalf("lyria-4 spec mismatch: %+v", l4)
+	}
+	for _, m := range GenerationModels() {
+		if m.SelectedModel == "Lyria 3 Pro" {
+			t.Fatalf("retired Lyria 3 Pro must not remain in active GenerationModels(): %+v", m)
+		}
 	}
 }
 

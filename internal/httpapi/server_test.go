@@ -810,10 +810,29 @@ func TestOpenAIAuthBoundaries(t *testing.T) {
 	for _, model := range modelsPayload.Data {
 		modelIDs[model.ID] = true
 	}
-	for _, id := range []string{"lyria", "lyria-fast", "lyria-pro", "lyria-pro-fast"} {
+	for _, id := range []string{"lyria-4", "lyria-4-fast", "lyria-4-direct", "lyria", "lyria-fast", "lyria-direct"} {
 		if !modelIDs[id] {
 			t.Fatalf("GET /v1/models missing %q: %+v", id, modelsPayload.Data)
 		}
+	}
+	for _, retired := range []string{"lyria-pro", "lyria-pro-fast", "lyria-pro-direct"} {
+		if modelIDs[retired] {
+			t.Fatalf("GET /v1/models should not list retired model %q: %+v", retired, modelsPayload.Data)
+		}
+	}
+	retiredResp := doJSONRequest(t, http.MethodGet, ts.URL+"/v1/models/lyria-pro", "test-api-key", nil)
+	if retiredResp.Code != http.StatusOK {
+		t.Fatalf("GET /v1/models/lyria-pro status = %d, body = %s", retiredResp.Code, retiredResp.Body.String())
+	}
+	var retiredPayload struct {
+		ID         string `json:"id"`
+		IsAlias    bool   `json:"is_alias"`
+		Deprecated bool   `json:"deprecated"`
+		Target     string `json:"target"`
+	}
+	decodeResponse(t, retiredResp, &retiredPayload)
+	if !retiredPayload.IsAlias || !retiredPayload.Deprecated || retiredPayload.Target != "lyria" {
+		t.Fatalf("unexpected retired alias detail payload: %+v", retiredPayload)
 	}
 	aliasesNoAuth := doJSONRequest(t, http.MethodGet, ts.URL+"/v1/models/aliases", "", nil)
 	if aliasesNoAuth.Code != http.StatusUnauthorized {
@@ -1026,15 +1045,15 @@ func TestChatCompletionsEndToEndWithMockFlowMusic(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Fatalf("decode conversation request: %v", err)
 			}
-			if req.ModelName != "producer:standard" || len(req.Parts) != 1 || req.Parts[0].PartKind != "user-prompt" || !strings.Contains(req.Parts[0].Content, "make city pop") {
+			if len(req.Parts) != 1 || req.Parts[0].PartKind != "user-prompt" || !strings.Contains(req.Parts[0].Content, "make city pop") {
 				t.Fatalf("unexpected conversation request: %+v", req)
 			}
 			if strings.Contains(req.Parts[0].Content, "pro fast") {
-				if req.Mode != "standard" || req.ClientContext.GhostwriterVersion != "pro" || req.ClientContext.SelectedModel != "Lyria 3 Pro" {
-					t.Fatalf("unexpected pro fast request: %+v", req)
+				if req.ModelName != "producer:fast" || req.Mode != "standard" || req.ClientContext.GhostwriterVersion != "standard" || req.ClientContext.SelectedModel != "Lyria 3.5" {
+					t.Fatalf("unexpected pro fast (deprecated alias -> lyria-fast) request: %+v", req)
 				}
 				sawProFast = true
-			} else if req.Mode != "standard" || req.ClientContext.GhostwriterVersion != "standard" || req.ClientContext.SelectedModel != "Lyria 3.5" {
+			} else if req.ModelName != "producer:standard" || req.Mode != "standard" || req.ClientContext.GhostwriterVersion != "standard" || req.ClientContext.SelectedModel != "Lyria 3.5" {
 				t.Fatalf("unexpected standard request: %+v", req)
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"job_id": "job-1"})

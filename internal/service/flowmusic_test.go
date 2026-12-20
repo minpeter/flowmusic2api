@@ -535,11 +535,13 @@ func TestBuildConversationRequestMapsLyriaVariants(t *testing.T) {
 		wantSelectedModel  string
 		wantGhostwriterVer string
 	}{
+		{model: "lyria-4", wantModelName: "producer:standard", wantMode: "standard", wantSelectedModel: "Lyria 4", wantGhostwriterVer: "standard"},
+		{model: "lyria-4-fast", wantModelName: "producer:fast", wantMode: "standard", wantSelectedModel: "Lyria 4", wantGhostwriterVer: "standard"},
 		{model: "lyria", wantModelName: "producer:standard", wantMode: "standard", wantSelectedModel: "Lyria 3.5", wantGhostwriterVer: "standard"},
-		{model: "Lyria-fast", wantModelName: "producer:standard", wantMode: "standard", wantSelectedModel: "Lyria 3.5", wantGhostwriterVer: "standard"},
+		{model: "Lyria-fast", wantModelName: "producer:fast", wantMode: "standard", wantSelectedModel: "Lyria 3.5", wantGhostwriterVer: "standard"},
 		{model: "lyria-3.5", wantModelName: "producer:standard", wantMode: "standard", wantSelectedModel: "Lyria 3.5", wantGhostwriterVer: "standard"},
-		{model: "lyria-pro", wantModelName: "producer:standard", wantMode: "standard", wantSelectedModel: "Lyria 3 Pro", wantGhostwriterVer: "pro"},
-		{model: "lyria-pro-fast", wantModelName: "producer:standard", wantMode: "standard", wantSelectedModel: "Lyria 3 Pro", wantGhostwriterVer: "pro"},
+		{model: "lyria-pro", wantModelName: "producer:standard", wantMode: "standard", wantSelectedModel: "Lyria 3.5", wantGhostwriterVer: "standard"},
+		{model: "lyria-pro-fast", wantModelName: "producer:fast", wantMode: "standard", wantSelectedModel: "Lyria 3.5", wantGhostwriterVer: "standard"},
 		{model: "flowmusic-producer-standard", wantModelName: "producer:standard", wantMode: "standard", wantSelectedModel: "Lyria 3.5", wantGhostwriterVer: "standard"},
 	}
 	for _, tt := range tests {

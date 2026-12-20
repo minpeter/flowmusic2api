@@ -945,12 +945,12 @@
             {name:'其他模型',filter:()=>true}
         ];
         const TEST_FALLBACK_MODELS={
-            'lyria-4':'Latest flagship model (Lyria 4, up to 307s)',
-            'lyria-4-fast':'Lyria 4 fast mode',
-            'lyria':'Top performing model (Lyria 3.5)',
-            'lyria-fast':'Lyria 3.5 alias using FlowMusic standard mode',
-            'lyria-pro':'Legacy model (Lyria 3 Pro), deeper composition reasoning',
-            'lyria-pro-fast':'Legacy Lyria 3 Pro alias using FlowMusic standard mode'
+            'lyria-4':'Next-generation flagship model (Lyria 4, 48kHz, up to 307s)',
+            'lyria-4-fast':'Lyria 4 with fast Producer orchestration (producer:fast)',
+            'lyria-4-direct':'Lyria 4 direct tool-call mode (no Producer rewrite)',
+            'lyria':'Top performing model (Lyria 3.5, 44.1kHz, up to 240s)',
+            'lyria-fast':'Lyria 3.5 with fast Producer orchestration (producer:fast)',
+            'lyria-direct':'Lyria 3.5 direct tool-call mode (no Producer rewrite)'
         };
         let adminPwless=false;
         const $=(id)=>document.getElementById(id),

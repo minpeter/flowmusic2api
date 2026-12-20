@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const DefaultGenerationModelID = "lyria"
+const DefaultGenerationModelID = "lyria-4"
 
 const (
 	ProtocolModeRefreshToken = "refresh_token"
@@ -21,118 +21,166 @@ type GenerationModel struct {
 	FlowMusicModelName string
 	FlowMusicMode      string
 	// SelectedModel is FlowMusic client_context.selected_model (public_name).
-	// HAR 2026-07-30: "Lyria 3.5" (flagship default), "Lyria 3 Pro" (legacy).
+	// Upstream GET /__api/models currently serves "Lyria 4" (default) and "Lyria 3.5".
 	SelectedModel      string
 	GhostwriterVersion string
 	Aliases            []string
+	DeprecatedAliases  []string
 	// Direct models skip the Producer chat and dispatch verbatim (whitespace-collapsed)
 	// through /producer/tool-call (Lyria 4 two-step plan->generate, or audio__create_song).
-	Direct bool
+	Direct             bool
+	IsDefault          bool
+	MaxDurationSeconds float64
+	MaxUploadBytes     int64
+	SampleRateHz       int
+	OutputFormats      []string
+	Capabilities       []string
 }
+
+var (
+	lyria4Capabilities = []string{
+		"song_plan",
+		"audio_reference",
+		"multi_reference",
+		"section_replace",
+		"extend",
+		"cover",
+		"stem_edit",
+		"lyric_translation",
+		"bpm",
+		"seed",
+		"prompt_strength",
+		"image_reference",
+		"lyrics",
+		"instrumental",
+		"negative_prompt",
+		"stems",
+		"dsp_effects",
+		"multi_turn",
+	}
+	lyria35Capabilities = []string{
+		"lyrics",
+		"instrumental",
+		"bpm",
+		"seed",
+		"image_reference",
+		"negative_prompt",
+		"stems",
+		"dsp_effects",
+		"multi_turn",
+	}
+	defaultAudioOutputFormats = []string{"mp3", "wav", "m4a"}
+)
 
 var generationModels = []GenerationModel{
 	{
 		ID:                 "lyria-4",
 		Name:               "Lyria 4",
-		Description:        "Next-generation model (Lyria 4)",
+		Description:        "Next-generation flagship model (Lyria 4, 48kHz, up to 307s, audio reference & section/stem editing)",
 		FlowMusicModelName: "producer:standard",
 		FlowMusicMode:      "standard",
 		SelectedModel:      "Lyria 4",
 		GhostwriterVersion: "standard",
 		Aliases:            []string{"lyria4", "lyria-4.0", "lyria-4-standard"},
+		IsDefault:          true,
+		MaxDurationSeconds: 307.2,
+		MaxUploadBytes:     62914560,
+		SampleRateHz:       48000,
+		OutputFormats:      defaultAudioOutputFormats,
+		Capabilities:       lyria4Capabilities,
 	},
 	{
 		ID:                 "lyria-4-fast",
 		Name:               "Lyria 4 Fast",
-		Description:        "Lyria 4 fast agent mode",
+		Description:        "Lyria 4 with fast Producer orchestration (producer:fast, 48kHz, up to 307s)",
 		FlowMusicModelName: "producer:fast",
 		FlowMusicMode:      "standard",
 		SelectedModel:      "Lyria 4",
 		GhostwriterVersion: "standard",
 		Aliases:            []string{"lyria4-fast"},
-	},
-	{
-		ID:                 "lyria",
-		Name:               "Lyria 3.5",
-		Description:        "Top performing, flagship model (Lyria 3.5)",
-		FlowMusicModelName: "producer:standard",
-		FlowMusicMode:      "standard",
-		SelectedModel:      "Lyria 3.5",
-		GhostwriterVersion: "standard",
-		Aliases:            []string{"lyria-3.5", "lyria-standard", "flowmusic-producer-standard", "flowmusic-standard", "flowmusic"},
-	},
-	{
-		ID:                 "lyria-fast",
-		Name:               "Lyria 3.5 Fast",
-		Description:        "Lyria 3.5 alias using FlowMusic standard mode",
-		FlowMusicModelName: "producer:standard",
-		FlowMusicMode:      "standard",
-		SelectedModel:      "Lyria 3.5",
-		GhostwriterVersion: "standard",
-		Aliases:            []string{"lyria-3.5-fast"},
-	},
-	{
-		ID:                 "lyria-pro",
-		Name:               "Lyria 3 Pro",
-		Description:        "Legacy model (Lyria 3 Pro), deeper composition reasoning",
-		FlowMusicModelName: "producer:standard",
-		FlowMusicMode:      "standard",
-		SelectedModel:      "Lyria 3 Pro",
-		GhostwriterVersion: "pro",
-		Aliases:            []string{"lyria-3-pro", "lyria-3.pro"},
-	},
-	{
-		ID:                 "lyria-pro-fast",
-		Name:               "Lyria 3 Pro Fast",
-		Description:        "Legacy Lyria 3 Pro alias using FlowMusic standard mode",
-		FlowMusicModelName: "producer:standard",
-		FlowMusicMode:      "standard",
-		SelectedModel:      "Lyria 3 Pro",
-		GhostwriterVersion: "pro",
-		Aliases:            []string{"lyria-3-pro-fast"},
+		MaxDurationSeconds: 307.2,
+		MaxUploadBytes:     62914560,
+		SampleRateHz:       48000,
+		OutputFormats:      defaultAudioOutputFormats,
+		Capabilities:       lyria4Capabilities,
 	},
 	{
 		ID:                 "lyria-4-direct",
 		Name:               "Lyria 4 Direct",
-		Description:        "Lyria 4, prompt sent verbatim as user_intent to lyria__write_song_plan then lyria__generate_song",
+		Description:        "Lyria 4 direct tool-call mode (lyria__write_song_plan -> lyria__generate_song, no Producer rewrite)",
 		FlowMusicModelName: "producer:standard",
 		FlowMusicMode:      "standard",
 		SelectedModel:      "Lyria 4",
 		GhostwriterVersion: "standard",
 		Aliases:            []string{"lyria4-direct"},
 		Direct:             true,
+		MaxDurationSeconds: 307.2,
+		MaxUploadBytes:     62914560,
+		SampleRateHz:       48000,
+		OutputFormats:      defaultAudioOutputFormats,
+		Capabilities:       lyria4Capabilities,
+	},
+	{
+		ID:                 "lyria",
+		Name:               "Lyria 3.5",
+		Description:        "Top performing model (Lyria 3.5, 44.1kHz, up to 240s)",
+		FlowMusicModelName: "producer:standard",
+		FlowMusicMode:      "standard",
+		SelectedModel:      "Lyria 3.5",
+		GhostwriterVersion: "standard",
+		Aliases:            []string{"lyria-3.5", "lyria-standard", "flowmusic-producer-standard", "flowmusic-standard", "flowmusic"},
+		DeprecatedAliases:  []string{"lyria-pro", "lyria-3-pro", "lyria-3.pro"},
+		MaxDurationSeconds: 240.0,
+		MaxUploadBytes:     41943040,
+		SampleRateHz:       44100,
+		OutputFormats:      defaultAudioOutputFormats,
+		Capabilities:       lyria35Capabilities,
+	},
+	{
+		ID:                 "lyria-fast",
+		Name:               "Lyria 3.5 Fast",
+		Description:        "Lyria 3.5 with fast Producer orchestration (producer:fast, 44.1kHz, up to 240s)",
+		FlowMusicModelName: "producer:fast",
+		FlowMusicMode:      "standard",
+		SelectedModel:      "Lyria 3.5",
+		GhostwriterVersion: "standard",
+		Aliases:            []string{"lyria-3.5-fast"},
+		DeprecatedAliases:  []string{"lyria-pro-fast", "lyria-3-pro-fast"},
+		MaxDurationSeconds: 240.0,
+		MaxUploadBytes:     41943040,
+		SampleRateHz:       44100,
+		OutputFormats:      defaultAudioOutputFormats,
+		Capabilities:       lyria35Capabilities,
 	},
 	{
 		ID:                 "lyria-direct",
 		Name:               "Lyria 3.5 Direct",
-		Description:        "Lyria 3.5, prompt sent verbatim to audio__create_song (no Producer rewrite)",
+		Description:        "Lyria 3.5 direct tool-call mode (audio__create_song, no Producer rewrite)",
 		FlowMusicModelName: "producer:standard",
 		FlowMusicMode:      "standard",
 		SelectedModel:      "Lyria 3.5",
 		GhostwriterVersion: "standard",
 		Aliases:            []string{"lyria-3.5-direct"},
+		DeprecatedAliases:  []string{"lyria-pro-direct", "lyria-3-pro-direct"},
 		Direct:             true,
-	},
-	{
-		ID:                 "lyria-pro-direct",
-		Name:               "Lyria 3 Pro Direct",
-		Description:        "Lyria 3 Pro, prompt sent verbatim to audio__create_song (no Producer rewrite)",
-		FlowMusicModelName: "producer:standard",
-		FlowMusicMode:      "standard",
-		SelectedModel:      "Lyria 3 Pro",
-		GhostwriterVersion: "pro",
-		Aliases:            []string{"lyria-3-pro-direct"},
-		Direct:             true,
+		MaxDurationSeconds: 240.0,
+		MaxUploadBytes:     41943040,
+		SampleRateHz:       44100,
+		OutputFormats:      defaultAudioOutputFormats,
+		Capabilities:       lyria35Capabilities,
 	},
 }
 
 var generationModelIndex map[string]GenerationModel
 
 func init() {
-	generationModelIndex = make(map[string]GenerationModel, len(generationModels)*4)
+	generationModelIndex = make(map[string]GenerationModel, len(generationModels)*6)
 	for _, model := range generationModels {
 		generationModelIndex[NormalizeGenerationModelID(model.ID)] = model
 		for _, alias := range model.Aliases {
+			generationModelIndex[NormalizeGenerationModelID(alias)] = model
+		}
+		for _, alias := range model.DeprecatedAliases {
 			generationModelIndex[NormalizeGenerationModelID(alias)] = model
 		}
 	}
@@ -142,6 +190,9 @@ func GenerationModels() []GenerationModel {
 	out := make([]GenerationModel, len(generationModels))
 	for i, model := range generationModels {
 		model.Aliases = append([]string(nil), model.Aliases...)
+		model.DeprecatedAliases = append([]string(nil), model.DeprecatedAliases...)
+		model.OutputFormats = append([]string(nil), model.OutputFormats...)
+		model.Capabilities = append([]string(nil), model.Capabilities...)
 		out[i] = model
 	}
 	return out
