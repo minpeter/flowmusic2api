@@ -174,10 +174,15 @@ func (s *Server) Handler() http.Handler {
 		pr.Post("/v1/audio/speech", s.handleAudioGenerations)
 		pr.Post("/v1/music/results", s.handleMusicResults)
 
-		// Studio capabilities: Direct Tool-Call / Mono / Edit / DSP / Upload / Stems / Library / Conversations / Lyrics / Search / Cover / Veo Video / Settings / RealTime WS
+		// Studio capabilities: Direct Tool-Call / Mono / Edit / DSP / Recipes / Tools / Upload / Stems / Library / Playlists / Projects / Discover / Conversations / Lyrics / Search / Cover / Veo Video / Settings / RealTime WS
 		pr.Post("/v1/music/generate", s.handleStudioGenerate)
 		pr.Post("/v1/music/edit", s.handleStudioEdit)
+		pr.Post("/v1/music/effect", s.handleStudioApplyDSPEffect)
+		pr.Post("/v1/music/recipes/render", s.handleStudioRenderRecipe)
+		pr.Get("/v1/music/tools", s.handleStudioListTools)
+		pr.Post("/v1/music/tools/{toolName}", s.handleStudioRunTool)
 		pr.Post("/v1/music/upload", s.handleStudioUploadAudio)
+		pr.Post("/v1/music/images/upload", s.handleStudioUploadImage)
 		pr.Post("/v1/music/stems", s.handleStudioSplitStems)
 		pr.Post("/v1/music/lyrics", s.handleStudioGenerateLyrics)
 		pr.Post("/v1/music/lyrics/edit", s.handleStudioEditLyrics)
@@ -186,6 +191,8 @@ func (s *Server) Handler() http.Handler {
 		pr.Get("/v1/music/conversations/{conversationID}", s.handleStudioGetConversation)
 		pr.Delete("/v1/music/conversations/{conversationID}", s.handleStudioDeleteConversation)
 		pr.Get("/v1/music/conversations/{conversationID}/running-job", s.handleStudioConversationRunningJob)
+		pr.Get("/v1/music/conversations/{conversationID}/usage", s.handleStudioConversationUsage)
+		pr.Get("/v1/music/conversations/{conversationID}/clip-count", s.handleStudioConversationClipCount)
 		pr.Get("/v1/music/clips", s.handleStudioListClips)
 		pr.Get("/v1/music/clips/favorites", s.handleStudioListFavoriteClips)
 		pr.Post("/v1/music/clips/batch-download", s.handleStudioBatchDownload)
@@ -195,7 +202,10 @@ func (s *Server) Handler() http.Handler {
 		pr.Delete("/v1/music/clips/{clipID}", s.handleStudioDeleteClip)
 		pr.Post("/v1/music/clips/{clipID}/trim", s.handleStudioTrimClip)
 		pr.Post("/v1/music/clips/{clipID}/tempo", s.handleStudioTempoShiftClip)
+		pr.Post("/v1/music/clips/{clipID}/effect", s.handleStudioClipDSPEffect)
+		pr.Post("/v1/music/clips/{clipID}/modify", s.handleStudioModifyClip)
 		pr.Post("/v1/music/clips/{clipID}/favorite", s.handleStudioFavoriteClip)
+		pr.Post("/v1/music/clips/{clipID}/preference", s.handleStudioClipPreference)
 		pr.Get("/v1/music/clips/{clipID}/lineage", s.handleStudioClipLineage)
 		pr.Get("/v1/music/clips/{clipID}/versions", s.handleStudioClipVersions)
 		pr.Post("/v1/music/clips/{clipID}/caption", s.handleStudioCaptionClip)
@@ -205,6 +215,36 @@ func (s *Server) Handler() http.Handler {
 		pr.Post("/v1/music/clips/{clipID}/remove-vocals", s.handleStudioRemoveVocals)
 		pr.Get("/v1/music/clips/{clipID}/transcription", s.handleStudioClipTranscription)
 		pr.Get("/v1/music/clips/{clipID}/lyrics-timestamps", s.handleStudioClipLyricsTimestamps)
+
+		// Playlists, Projects, Discovery & Mono Library
+		pr.Get("/v1/music/playlists", s.handleStudioListPlaylists)
+		pr.Post("/v1/music/playlists", s.handleStudioCreatePlaylist)
+		pr.Get("/v1/music/playlists/{playlistID}", s.handleStudioGetPlaylist)
+		pr.Patch("/v1/music/playlists/{playlistID}", s.handleStudioUpdatePlaylist)
+		pr.Delete("/v1/music/playlists/{playlistID}", s.handleStudioDeletePlaylist)
+		pr.Post("/v1/music/playlists/{playlistID}/clips", s.handleStudioAddPlaylistClips)
+		pr.Delete("/v1/music/playlists/{playlistID}/clips", s.handleStudioRemovePlaylistClips)
+		pr.Post("/v1/music/playlists/{playlistID}/reorder", s.handleStudioReorderPlaylistClips)
+		pr.Post("/v1/music/playlists/{playlistID}/favorite", s.handleStudioFavoritePlaylist)
+
+		pr.Get("/v1/music/projects", s.handleStudioListProjects)
+		pr.Post("/v1/music/projects", s.handleStudioCreateProject)
+		pr.Get("/v1/music/projects/{projectID}", s.handleStudioGetProject)
+		pr.Patch("/v1/music/projects/{projectID}", s.handleStudioUpdateProject)
+		pr.Delete("/v1/music/projects/{projectID}", s.handleStudioDeleteProject)
+		pr.Get("/v1/music/projects/{projectID}/clips", s.handleStudioProjectClips)
+		pr.Get("/v1/music/projects/{projectID}/conversations", s.handleStudioProjectConversations)
+
+		pr.Get("/v1/music/discover/trending", s.handleStudioTrendingPlaylists)
+		pr.Get("/v1/music/discover/trending/{period}", s.handleStudioTrendingPlaylists)
+		pr.Get("/v1/music/discover/featured/playlists", s.handleStudioFeaturedPlaylists)
+		pr.Get("/v1/music/discover/featured/clips", s.handleStudioFeaturedClips)
+		pr.Get("/v1/music/discover/suggestions", s.handleStudioSuggestions)
+
+		pr.Get("/v1/music/library/audio", s.handleStudioMonoAudioLibrary)
+		pr.Get("/v1/music/library/text", s.handleStudioMonoTextLibrary)
+		pr.Get("/v1/music/persona", s.handleStudioGetMonoPersona)
+
 		pr.Post("/v1/images/generations", s.handleStudioGenerateCover)
 		pr.Post("/v1/music/cover", s.handleStudioGenerateCover)
 		pr.Group(func(vr chi.Router) {
@@ -219,6 +259,9 @@ func (s *Server) Handler() http.Handler {
 			sr.Use(s.requireFeatureFlag(s.cfg.EnableAccountSettingsAPI, "account settings API is disabled (set FLOWMUSIC_ENABLE_ACCOUNT_SETTINGS_API=true to enable)"))
 			sr.Get("/v1/account/settings", s.handleStudioGetAccountSettings)
 			sr.Patch("/v1/account/settings", s.handleStudioUpdateAccountSettings)
+			sr.Patch("/v1/account/persona", s.handleStudioUpdateMonoPersona)
+			sr.Get("/v1/account/custom-instructions", s.handleStudioGetCustomInstructions)
+			sr.Patch("/v1/account/custom-instructions", s.handleStudioUpdateCustomInstructions)
 		})
 		pr.Group(func(wr chi.Router) {
 			wr.Use(s.requireFeatureFlag(s.cfg.EnableRealtimeWS, "realtime websocket proxy is disabled (set FLOWMUSIC_ENABLE_REALTIME_WS=true to enable)"))

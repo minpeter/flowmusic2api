@@ -492,15 +492,17 @@ func (s *Server) handleStudioClipTranscription(w http.ResponseWriter, r *http.Re
 
 func (s *Server) handleStudioGenerateCover(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Prompt string `json:"prompt"`
+		Prompt      string   `json:"prompt"`
+		AspectRatio string   `json:"aspect_ratio,omitempty"`
+		ImageURLs   []string `json:"image_urls,omitempty"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, err)
 		return
 	}
-	res, err := s.studio.GenerateCoverImage(r.Context(), req.Prompt)
+	res, err := s.studio.GenerateCoverImageAdvanced(r.Context(), req.Prompt, req.AspectRatio, req.ImageURLs)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, err)
+		writeStudioError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
