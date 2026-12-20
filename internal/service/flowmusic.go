@@ -12,11 +12,13 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"sync"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unsafe"
 
 	"flowmusic2api/internal/config"
 	"flowmusic2api/internal/domain"
@@ -45,6 +47,7 @@ type ConversationResult struct {
 	RawEvents    []string
 	ClipIDs      []string
 	OperationIDs []string
+	HasTextReply bool
 }
 
 type ConversationStreamEvent struct {
@@ -725,7 +728,24 @@ func BuildDirectToolCallRequest(prompt, model, toolCallID string) DirectToolCall
 }
 
 func collapsePromptWhitespace(prompt string) string {
-	return strings.Join(strings.Fields(strings.TrimSpace(prompt)), " ")
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
+		return ""
+	}
+	prevSpace := false
+	for _, r := range prompt {
+		if r == ' ' {
+			if prevSpace {
+				return strings.Join(strings.Fields(prompt), " ")
+			}
+			prevSpace = true
+		} else if r == '\t' || r == '\n' || r == '\r' || (r >= 0x80 && unicode.IsSpace(r)) {
+			return strings.Join(strings.Fields(prompt), " ")
+		} else {
+			prevSpace = false
+		}
+	}
+	return prompt
 }
 
 func buildMusicGenerationPrompt(prompt string) string {
@@ -770,11 +790,20 @@ func compactMusicPrompt(prompt string) string {
 }
 
 func promptContainsExplicitLyrics(prompt string) bool {
-	lower := strings.ToLower(prompt)
-	if strings.Contains(lower, "歌词") || strings.Contains(lower, "lyrics") {
+	// Fast path: skip allocating strings.ToLower if none of the marker prefixes exist.
+	hasBracket := strings.IndexByte(prompt, '[') >= 0
+	hasLyricsWord := strings.Contains(prompt, "歌词") ||
+		strings.Contains(prompt, "lyrics") ||
+		strings.Contains(prompt, "Lyrics") ||
+		strings.Contains(prompt, "LYRICS")
+	if hasLyricsWord {
 		return true
 	}
-	for _, marker := range []string{
+	if !hasBracket {
+		return false
+	}
+	lower := strings.ToLower(prompt)
+	for _, marker := range [...]string{
 		"[verse]", "[chorus]", "[bridge]", "[intro]", "[outro]", "[pre-chorus]",
 		"[主歌]", "[副歌]", "[导歌]", "[桥段]", "[前奏]", "[尾奏]",
 	} {
@@ -785,11 +814,22 @@ func promptContainsExplicitLyrics(prompt string) bool {
 	return false
 }
 
+var sseScannerBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 64*1024)
+		return &buf
+	},
+}
+
 func (c *FlowMusicClient) StreamMessages(ctx context.Context, account domain.Account, jobID string) (ConversationResult, error) {
-	return c.StreamMessagesWithEvents(ctx, account, jobID, nil)
+	return c.streamMessages(ctx, account, jobID, nil, false)
 }
 
 func (c *FlowMusicClient) StreamMessagesWithEvents(ctx context.Context, account domain.Account, jobID string, onEvent func(ConversationStreamEvent)) (ConversationResult, error) {
+	return c.streamMessages(ctx, account, jobID, onEvent, onEvent != nil)
+}
+
+func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Account, jobID string, onEvent func(ConversationStreamEvent), emitTextDeltas bool) (ConversationResult, error) {
 	result := ConversationResult{JobID: jobID}
 	var cancel context.CancelFunc
 	var idleTimedOut atomic.Bool
@@ -843,7 +883,15 @@ func (c *FlowMusicClient) StreamMessagesWithEvents(ctx context.Context, account 
 		idleTimer.Reset(idleTimeout)
 	}
 	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	bufPtr := sseScannerBufPool.Get().(*[]byte)
+	buf := (*bufPtr)[:0]
+	defer func() {
+		if cap(buf) <= 128*1024 {
+			*bufPtr = buf[:0]
+			sseScannerBufPool.Put(bufPtr)
+		}
+	}()
+	scanner.Buffer(buf, 8*1024*1024)
 	var currentEvent string
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -860,6 +908,17 @@ func (c *FlowMusicClient) StreamMessagesWithEvents(ctx context.Context, account 
 			break
 		}
 		if data == "" {
+			continue
+		}
+		// Fast-path: streaming text delta frames dominate SSE traffic (100-400 per job)
+		// and carry no clip/operation IDs or tool returns. Skip generic map unmarshaling,
+		// deep tree walks, and RawEvents bloat (and skip parsing entirely when no caller
+		// subscribes to text delta progress events).
+		if isFastTextDeltaFrame(currentEvent, data) {
+			result.HasTextReply = true
+			if emitTextDeltas && onEvent != nil {
+				onEvent(parseFastTextDeltaEvent(currentEvent, data))
+			}
 			continue
 		}
 		result.RawEvents = append(result.RawEvents, data)
@@ -905,6 +964,37 @@ func (c *FlowMusicClient) StreamMessagesWithEvents(ctx context.Context, account 
 	return result, nil
 }
 
+func isFastTextDeltaFrame(eventName, data string) bool {
+	if eventName != "part" {
+		return false
+	}
+	if !strings.Contains(data, `"delta"`) {
+		return false
+	}
+	for _, needle := range [...]string{"clip", "operation", "op_id", "opId", "tool-", "clarifying", "song_plan", "lyrics_id", "conversation_id"} {
+		if strings.Contains(data, needle) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseFastTextDeltaEvent(eventName, data string) ConversationStreamEvent {
+	var env struct {
+		Status string `json:"status"`
+		Delta  string `json:"delta"`
+	}
+	rawBytes := unsafe.Slice(unsafe.StringData(data), len(data))
+	_ = json.Unmarshal(rawBytes, &env)
+	return ConversationStreamEvent{
+		Event:     eventName,
+		Data:      data,
+		Status:    strings.TrimSpace(env.Status),
+		PartKind:  "text",
+		TextDelta: strings.TrimSpace(env.Delta),
+	}
+}
+
 func (c *FlowMusicClient) PollClips(ctx context.Context, account domain.Account, ids []string, deadline time.Time) ([]string, error) {
 	return c.PollClipsWithProgress(ctx, account, ids, deadline, nil)
 }
@@ -927,7 +1017,7 @@ func (c *FlowMusicClient) PollClipsWithProgress(ctx context.Context, account dom
 		err     error
 	}
 
-	pollInterval := time.Second
+	pollInterval := 500 * time.Millisecond
 	timer := time.NewTimer(pollInterval)
 	timer.Stop()
 	defer timer.Stop()
@@ -993,7 +1083,9 @@ func (c *FlowMusicClient) PollClipsWithProgress(ctx context.Context, account dom
 		if wait > remaining {
 			wait = remaining
 		}
-		if pollInterval < 3*time.Second {
+		if pollInterval < time.Second {
+			pollInterval = time.Second
+		} else if pollInterval < 3*time.Second {
 			pollInterval += time.Second
 		}
 		timer.Reset(wait)
@@ -1057,7 +1149,7 @@ func (c *FlowMusicClient) WaitForClipsReady(
 	if len(cleanIDs) == 0 {
 		return nil, nil
 	}
-	pollInterval := time.Second
+	pollInterval := 500 * time.Millisecond
 	timer := time.NewTimer(pollInterval)
 	timer.Stop()
 	defer timer.Stop()
@@ -1104,7 +1196,9 @@ func (c *FlowMusicClient) WaitForClipsReady(
 		if wait > remaining {
 			wait = remaining
 		}
-		if pollInterval < 3*time.Second {
+		if pollInterval < time.Second {
+			pollInterval = time.Second
+		} else if pollInterval < 3*time.Second {
 			pollInterval += time.Second
 		}
 		timer.Reset(wait)
@@ -1309,9 +1403,6 @@ func (c *FlowMusicClient) getHTTPClient(proxyURL string) *http.Client {
 
 func (c *FlowMusicClient) getHTTPClientForAccount(accountID int64, proxyURL string) (*http.Client, error) {
 	proxyURL = strings.TrimSpace(proxyURL)
-	if _, err := ParseAndValidateProxyURL(proxyURL, c.cfg.StrictProxy); err != nil {
-		return nil, err
-	}
 	key := httpClientKey{accountID: accountID, proxyURL: proxyURL}
 	c.mu.RLock()
 	if client, ok := c.httpClients[key]; ok {
@@ -1319,6 +1410,10 @@ func (c *FlowMusicClient) getHTTPClientForAccount(accountID int64, proxyURL stri
 		return client, nil
 	}
 	c.mu.RUnlock()
+
+	if _, err := ParseAndValidateProxyURL(proxyURL, c.cfg.StrictProxy); err != nil {
+		return nil, err
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1349,9 +1444,6 @@ func (c *FlowMusicClient) getHTTPClientForAccount(accountID int64, proxyURL stri
 
 func (c *FlowMusicClient) getStreamHTTPClientForAccount(accountID int64, proxyURL string) (*http.Client, error) {
 	proxyURL = strings.TrimSpace(proxyURL)
-	if _, err := ParseAndValidateProxyURL(proxyURL, c.cfg.StrictProxy); err != nil {
-		return nil, err
-	}
 	key := httpClientKey{accountID: accountID, proxyURL: proxyURL}
 	c.mu.RLock()
 	if client, ok := c.streamClients[key]; ok {
@@ -1574,47 +1666,87 @@ func extractRefreshTokenFromCookie(cookieValue string) string {
 	return getString(session, "refresh_token")
 }
 
+var (
+	sanitizedCookieCache     sync.Map
+	sanitizedCookieCacheSize atomic.Int64
+)
+
 // sanitizeOutboundCookie removes refresh_token and provider_refresh_token from
 // sb-sb-auth-token.* cookies so single-use refresh tokens are never transmitted
-// on outbound FlowMusic API requests.
+// on outbound FlowMusic API requests. Results are cached by raw cookie value.
 func sanitizeOutboundCookie(cookieValue string) string {
-	cookieValue = strings.TrimSpace(cookieValue)
 	if cookieValue == "" {
 		return ""
 	}
-	if !strings.Contains(cookieValue, "sb-sb-auth-token.") {
-		return cookieValue
+	if cached, ok := sanitizedCookieCache.Load(cookieValue); ok {
+		return cached.(string)
 	}
-	session := parseSupabaseSessionFromCookie(cookieValue)
-	otherParts := make([]string, 0)
-	for _, rawPart := range strings.Split(cookieValue, ";") {
-		part := strings.TrimSpace(rawPart)
-		if part == "" || strings.HasPrefix(part, "sb-sb-auth-token.") {
-			continue
+	trimmed := strings.TrimSpace(cookieValue)
+	if trimmed == "" {
+		return ""
+	}
+	result := trimmed
+	if strings.Contains(trimmed, "sb-sb-auth-token.") {
+		session := parseSupabaseSessionFromCookie(trimmed)
+		otherParts := make([]string, 0, 8)
+		for _, rawPart := range strings.Split(trimmed, ";") {
+			part := strings.TrimSpace(rawPart)
+			if part == "" || strings.HasPrefix(part, "sb-sb-auth-token.") {
+				continue
+			}
+			otherParts = append(otherParts, part)
 		}
-		otherParts = append(otherParts, part)
+		if session != nil {
+			delete(session, "refresh_token")
+			delete(session, "provider_refresh_token")
+			if sanitized := buildSupabaseAuthCookie(session, nil); sanitized != "" {
+				otherParts = append(otherParts, sanitized)
+			}
+		}
+		result = strings.Join(otherParts, "; ")
 	}
-	if session != nil {
-		delete(session, "refresh_token")
-		delete(session, "provider_refresh_token")
-		if sanitized := buildSupabaseAuthCookie(session, nil); sanitized != "" {
-			otherParts = append(otherParts, sanitized)
+	if sanitizedCookieCacheSize.Load() < maxSupabaseJWTCacheEntries {
+		if _, loaded := sanitizedCookieCache.LoadOrStore(cookieValue, result); !loaded {
+			sanitizedCookieCacheSize.Add(1)
 		}
 	}
-	return strings.Join(otherParts, "; ")
+	return result
 }
 
+var (
+	jwtExpiryCache     sync.Map // string (jwt) -> int64 (unix seconds, 0 = none/invalid)
+	jwtExpiryCacheSize atomic.Int64
+)
+
 func extractJWTExpiry(jwt string) *time.Time {
-	parts := strings.SplitN(strings.TrimSpace(jwt), ".", 3)
-	if len(parts) < 2 {
+	jwt = strings.TrimSpace(jwt)
+	dot1 := strings.IndexByte(jwt, '.')
+	if dot1 < 0 {
 		return nil
 	}
-	raw := parts[1]
+	if cached, ok := jwtExpiryCache.Load(jwt); ok {
+		sec := cached.(int64)
+		if sec <= 0 {
+			return nil
+		}
+		t := time.Unix(sec, 0).UTC()
+		return &t
+	}
+	rest := jwt[dot1+1:]
+	dot2 := strings.IndexByte(rest, '.')
+	raw := rest
+	if dot2 >= 0 {
+		raw = rest[:dot2]
+	}
+	if raw == "" {
+		return nil
+	}
 	data, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(raw, "="))
 	if err != nil {
 		pad := (4 - len(raw)%4) % 4
 		data, err = base64.StdEncoding.DecodeString(raw + strings.Repeat("=", pad))
 		if err != nil {
+			storeJWTExpiryCache(jwt, 0)
 			return nil
 		}
 	}
@@ -1622,10 +1754,21 @@ func extractJWTExpiry(jwt string) *time.Time {
 		Exp int64 `json:"exp"`
 	}
 	if err := json.Unmarshal(data, &claims); err != nil || claims.Exp <= 0 {
+		storeJWTExpiryCache(jwt, 0)
 		return nil
 	}
+	storeJWTExpiryCache(jwt, claims.Exp)
 	t := time.Unix(claims.Exp, 0).UTC()
 	return &t
+}
+
+func storeJWTExpiryCache(jwt string, exp int64) {
+	if jwtExpiryCacheSize.Load() >= maxSupabaseJWTCacheEntries {
+		return
+	}
+	if _, loaded := jwtExpiryCache.LoadOrStore(jwt, exp); !loaded {
+		jwtExpiryCacheSize.Add(1)
+	}
 }
 
 // isAuthRejection returns true ONLY when Supabase returns a permanent refresh-token
@@ -1679,12 +1822,8 @@ func extractRefreshTokenFromJWT(jwt string) string {
 
 func normalizeBearerToken(value string) string {
 	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	parts := strings.Fields(value)
-	if len(parts) >= 2 && strings.EqualFold(parts[0], "Bearer") {
-		return strings.TrimSpace(strings.Join(parts[1:], " "))
+	if len(value) >= 7 && strings.EqualFold(value[:6], "bearer") && (value[6] == ' ' || value[6] == '\t') {
+		return strings.TrimSpace(value[7:])
 	}
 	return value
 }
@@ -1773,9 +1912,99 @@ type sseToolContentFast struct {
 	ClipIDsCamel      []string `json:"clipIds"`
 }
 
+type ssePartFlatObjectEnvelope struct {
+	Status string `json:"status"`
+	Delta  string `json:"delta"`
+	Part   struct {
+		PartKind string             `json:"part_kind"`
+		ToolName string             `json:"tool_name"`
+		Args     sseToolArgsFast    `json:"args"`
+		Content  sseToolContentFast `json:"content"`
+	} `json:"part"`
+}
+
+func appendNonEmptyUnique(dst []string, val string) []string {
+	if val == "" {
+		return dst
+	}
+	return appendUnique(dst, val)
+}
+
+func applyToolContentFast(event *ConversationStreamEvent, c *sseToolContentFast) {
+	event.OperationIDs = appendNonEmptyUnique(event.OperationIDs, c.OperationID)
+	event.OperationIDs = appendNonEmptyUnique(event.OperationIDs, c.OperationIDA)
+	event.OperationIDs = appendNonEmptyUnique(event.OperationIDs, c.OperationIDB)
+	event.OperationIDs = appendNonEmptyUnique(event.OperationIDs, c.OperationIDCamel)
+	event.OperationIDs = appendNonEmptyUnique(event.OperationIDs, c.OperationIDACamel)
+	event.OperationIDs = appendNonEmptyUnique(event.OperationIDs, c.OperationIDBCamel)
+	event.OperationIDs = appendNonEmptyUnique(event.OperationIDs, c.OpID)
+	event.OperationIDs = appendNonEmptyUnique(event.OperationIDs, c.OpIDCamel)
+	for _, id := range c.OperationIDs {
+		event.OperationIDs = appendUnique(event.OperationIDs, id)
+	}
+	for _, id := range c.OperationIDsCamel {
+		event.OperationIDs = appendUnique(event.OperationIDs, id)
+	}
+	for _, id := range c.OpIDs {
+		event.OperationIDs = appendUnique(event.OperationIDs, id)
+	}
+	for _, id := range c.OpIDsCamel {
+		event.OperationIDs = appendUnique(event.OperationIDs, id)
+	}
+	event.ClipIDs = appendNonEmptyUnique(event.ClipIDs, c.ClipID)
+	event.ClipIDs = appendNonEmptyUnique(event.ClipIDs, c.ClipIDA)
+	event.ClipIDs = appendNonEmptyUnique(event.ClipIDs, c.ClipIDB)
+	event.ClipIDs = appendNonEmptyUnique(event.ClipIDs, c.ResultClipID)
+	event.ClipIDs = appendNonEmptyUnique(event.ClipIDs, c.OutputClipID)
+	event.ClipIDs = appendNonEmptyUnique(event.ClipIDs, c.ClipIDCamel)
+	event.ClipIDs = appendNonEmptyUnique(event.ClipIDs, c.ClipIDACamel)
+	event.ClipIDs = appendNonEmptyUnique(event.ClipIDs, c.ClipIDBCamel)
+	event.ClipIDs = appendNonEmptyUnique(event.ClipIDs, c.ResultClipIDCamel)
+	event.ClipIDs = appendNonEmptyUnique(event.ClipIDs, c.OutputClipIDCamel)
+	for _, id := range c.ClipIDs {
+		event.ClipIDs = appendUnique(event.ClipIDs, id)
+	}
+	for _, id := range c.ClipIDsCamel {
+		event.ClipIDs = appendUnique(event.ClipIDs, id)
+	}
+}
+
 func parseConversationStreamEvent(eventName, data string) ConversationStreamEvent {
 	event := ConversationStreamEvent{Event: eventName, Data: data}
-	rawBytes := []byte(data)
+	if len(data) == 0 {
+		return event
+	}
+	// Read-only zero-copy byte view for json.Unmarshal.
+	rawBytes := unsafe.Slice(unsafe.StringData(data), len(data))
+
+	// Single-pass fast path: flat tool-call / tool-return frame whose content is a flat JSON object.
+	if idx := bytes.Index(rawBytes, []byte(`"content":{`)); idx > 0 {
+		afterContent := rawBytes[idx+len(`"content":{`):]
+		// Ensure content itself has no nested object '{' (nested objects need deep walk).
+		closeIdx := bytes.IndexByte(afterContent, '}')
+		openIdx := bytes.IndexByte(afterContent, '{')
+		if openIdx < 0 || (closeIdx >= 0 && closeIdx < openIdx) {
+			var flat ssePartFlatObjectEnvelope
+			if err := json.Unmarshal(rawBytes, &flat); err == nil {
+				event.Status = strings.TrimSpace(flat.Status)
+				event.TextDelta = strings.TrimSpace(flat.Delta)
+				event.PartKind = strings.TrimSpace(flat.Part.PartKind)
+				event.ToolName = strings.TrimSpace(flat.Part.ToolName)
+				if event.PartKind == "" && event.ToolName != "" {
+					if event.Status == "start" {
+						event.PartKind = "tool-call"
+					} else if event.Status == "end" {
+						event.PartKind = "tool-return"
+					}
+				}
+				event.ToolTitle = strings.TrimSpace(flat.Part.Args.Title)
+				event.SoundPrompt = firstNonEmpty(flat.Part.Args.SoundPrompt, flat.Part.Args.UserIntent)
+				applyToolContentFast(&event, &flat.Part.Content)
+				return event
+			}
+		}
+	}
+
 	var env ssePartFastEnvelope
 	if err := json.Unmarshal(rawBytes, &env); err != nil {
 		return event
@@ -1795,19 +2024,21 @@ func parseConversationStreamEvent(eventName, data string) ConversationStreamEven
 		}
 	}
 	if argsRaw := bytes.TrimSpace(env.Part.Args); len(argsRaw) > 0 && argsRaw[0] == '{' {
-		var args sseToolArgsFast
-		if json.Unmarshal(argsRaw, &args) == nil {
-			event.ToolTitle = strings.TrimSpace(args.Title)
-			event.SoundPrompt = firstNonEmpty(args.SoundPrompt, args.UserIntent)
-		}
-		if (event.ToolTitle == "" || event.SoundPrompt == "") && bytes.IndexByte(argsRaw[1:], '{') >= 0 {
-			var argsMap map[string]any
-			if json.Unmarshal(argsRaw, &argsMap) == nil {
-				if event.ToolTitle == "" {
-					event.ToolTitle = findString(argsMap, "title")
-				}
-				if event.SoundPrompt == "" {
-					event.SoundPrompt = findString(argsMap, "sound_prompt")
+		if bytes.Contains(argsRaw, []byte("title")) || bytes.Contains(argsRaw, []byte("sound_prompt")) || bytes.Contains(argsRaw, []byte("user_intent")) {
+			var args sseToolArgsFast
+			if json.Unmarshal(argsRaw, &args) == nil {
+				event.ToolTitle = strings.TrimSpace(args.Title)
+				event.SoundPrompt = firstNonEmpty(args.SoundPrompt, args.UserIntent)
+			}
+			if (event.ToolTitle == "" || event.SoundPrompt == "") && bytes.IndexByte(argsRaw[1:], '{') >= 0 {
+				var argsMap map[string]any
+				if json.Unmarshal(argsRaw, &argsMap) == nil {
+					if event.ToolTitle == "" {
+						event.ToolTitle = findString(argsMap, "title")
+					}
+					if event.SoundPrompt == "" {
+						event.SoundPrompt = findString(argsMap, "sound_prompt")
+					}
 				}
 			}
 		}
@@ -1834,43 +2065,7 @@ func parseConversationStreamEvent(eventName, data string) ConversationStreamEven
 			if bytes.IndexByte(contentRaw[1:], '{') < 0 {
 				var c sseToolContentFast
 				if json.Unmarshal(contentRaw, &c) == nil {
-					for _, id := range []string{
-						c.OperationID, c.OperationIDA, c.OperationIDB,
-						c.OperationIDCamel, c.OperationIDACamel, c.OperationIDBCamel,
-						c.OpID, c.OpIDCamel,
-					} {
-						if id != "" {
-							event.OperationIDs = appendUnique(event.OperationIDs, id)
-						}
-					}
-					for _, id := range c.OperationIDs {
-						event.OperationIDs = appendUnique(event.OperationIDs, id)
-					}
-					for _, id := range c.OperationIDsCamel {
-						event.OperationIDs = appendUnique(event.OperationIDs, id)
-					}
-					for _, id := range c.OpIDs {
-						event.OperationIDs = appendUnique(event.OperationIDs, id)
-					}
-					for _, id := range c.OpIDsCamel {
-						event.OperationIDs = appendUnique(event.OperationIDs, id)
-					}
-					for _, id := range []string{
-						c.ClipID, c.ClipIDA, c.ClipIDB,
-						c.ResultClipID, c.OutputClipID,
-						c.ClipIDCamel, c.ClipIDACamel, c.ClipIDBCamel,
-						c.ResultClipIDCamel, c.OutputClipIDCamel,
-					} {
-						if id != "" {
-							event.ClipIDs = appendUnique(event.ClipIDs, id)
-						}
-					}
-					for _, id := range c.ClipIDs {
-						event.ClipIDs = appendUnique(event.ClipIDs, id)
-					}
-					for _, id := range c.ClipIDsCamel {
-						event.ClipIDs = appendUnique(event.ClipIDs, id)
-					}
+					applyToolContentFast(&event, &c)
 					return event
 				}
 			}
@@ -2295,17 +2490,19 @@ func directValue(m map[string]any, key string) (any, bool) {
 	if normalizedTarget == "" {
 		return nil, false
 	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
+	var bestKey string
+	var bestVal any
+	found := false
+	for k, v := range m {
 		if normalizeFieldName(k) == normalizedTarget {
-			return m[k], true
+			if !found || k < bestKey {
+				bestKey = k
+				bestVal = v
+				found = true
+			}
 		}
 	}
-	return nil, false
+	return bestVal, found
 }
 
 func scalarString(value any) string {

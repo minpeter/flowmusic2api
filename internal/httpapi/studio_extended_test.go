@@ -340,3 +340,40 @@ func TestStudioExtendedPlaylistsProjectsDiscoverAndMonoLibrary(t *testing.T) {
 		}
 	}
 }
+
+func TestModerationForbiddenMapsToHTTP400WithoutCooldown(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/__api/playlists":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"detail":"That text was flagged by moderation and cannot be used."}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/__api/clips/auth-user":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"clips":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	_, db, handler := newStudioTestServer(t, upstream.URL)
+	seedStudioTestAccount(t, db)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/music/playlists", strings.NewReader(`{"name":"Test","description":"R3"}`))
+	req.Header.Set("Authorization", "Bearer studio-key")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "moderation") {
+		t.Fatalf("moderation 403 expected HTTP 400, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Follow-up read must succeed immediately with zero cooldown.
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/music/clips?limit=1", nil)
+	req2.Header.Set("Authorization", "Bearer studio-key")
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("follow-up GET /v1/music/clips expected 200 (0s cooldown), got %d %s", rec2.Code, rec2.Body.String())
+	}
+}

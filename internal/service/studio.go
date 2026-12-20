@@ -211,10 +211,8 @@ func (s *StudioService) withPreferredAccount(ctx context.Context, preferredClipI
 			}
 			return err
 		}
-		var once sync.Once
-		safeRelease := func() { once.Do(release) }
-		err = fn(account, safeRelease)
-		safeRelease()
+		err = fn(account, release)
+		release()
 		if err == nil {
 			return nil
 		}
@@ -245,6 +243,72 @@ func (s *StudioService) withPreferredAccount(ctx context.Context, preferredClipI
 		}
 		if isForbiddenFailure(err) {
 			s.accounts.MarkAccountCooldown(account.ID, 30*time.Second)
+			excluded[account.ID] = struct{}{}
+			lastErr = err
+			continue
+		}
+		return err
+	}
+}
+
+// withReadAccount executes read-only metadata, discovery, or library requests against
+// an active account WITHOUT consuming a generation concurrency lease slot.
+func (s *StudioService) withReadAccount(ctx context.Context, preferredClipID string, fn func(account *domain.Account) error) error {
+	var preferredAccountID int64
+	if clipID := strings.TrimSpace(preferredClipID); clipID != "" && s.db != nil {
+		if ownerID, ok, err := s.db.GetClipOwner(ctx, clipID); err == nil && ok && ownerID > 0 {
+			preferredAccountID = ownerID
+		}
+	}
+	var excluded map[int64]struct{}
+	var refreshedOnce map[int64]bool
+	var lastErr error
+	for {
+		account, err := s.accounts.AcquireReadAccount(ctx, preferredAccountID, excluded)
+		preferredAccountID = 0
+		if err != nil {
+			if lastErr != nil {
+				return lastErr
+			}
+			return err
+		}
+		err = fn(account)
+		if err == nil {
+			return nil
+		}
+		if retryAfter, limited := isRateLimitFailure(err); limited {
+			s.accounts.MarkAccountCooldown(account.ID, retryAfter)
+			if excluded == nil {
+				excluded = make(map[int64]struct{}, 2)
+			}
+			excluded[account.ID] = struct{}{}
+			lastErr = err
+			continue
+		}
+		if isUnauthorizedFailure(err) {
+			if (refreshedOnce == nil || !refreshedOnce[account.ID]) && canRefreshAccount(*account) {
+				if refreshedOnce == nil {
+					refreshedOnce = make(map[int64]bool, 2)
+				}
+				refreshedOnce[account.ID] = true
+				refreshed, refreshErr := s.accounts.RefreshAccountForUnauthorized(ctx, account.ID, firstNonEmpty(account.AT, account.FlowBearer))
+				if refreshErr == nil && refreshed != nil && hasCurrentFlowBearer(*refreshed, time.Now().UTC()) {
+					preferredAccountID = account.ID
+					continue
+				}
+			}
+			if excluded == nil {
+				excluded = make(map[int64]struct{}, 2)
+			}
+			excluded[account.ID] = struct{}{}
+			lastErr = err
+			continue
+		}
+		if isForbiddenFailure(err) {
+			s.accounts.MarkAccountCooldown(account.ID, 30*time.Second)
+			if excluded == nil {
+				excluded = make(map[int64]struct{}, 2)
+			}
 			excluded[account.ID] = struct{}{}
 			lastErr = err
 			continue
@@ -841,11 +905,11 @@ func (s *StudioService) openPreferredStream(ctx context.Context, preferredClipID
 			preferredAccountID = ownerID
 		}
 	}
-	excluded := map[int64]struct{}{}
-	refreshedOnce := map[int64]bool{}
+	var excluded map[int64]struct{}
+	var refreshedOnce map[int64]bool
 	var lastErr error
 	for {
-		account, release, err := s.accounts.AcquirePreferredLease(ctx, preferredAccountID, excluded, 5*time.Minute, false)
+		account, err := s.accounts.AcquireReadAccount(ctx, preferredAccountID, excluded)
 		preferredAccountID = 0
 		if err != nil {
 			if lastErr != nil {
@@ -855,30 +919,28 @@ func (s *StudioService) openPreferredStream(ctx context.Context, preferredClipID
 		}
 		resp, err := openFn(*account)
 		if err == nil {
-			var once sync.Once
+			var closed atomic.Bool
 			cleanup := func() {
-				once.Do(func() {
+				if closed.CompareAndSwap(false, true) {
 					_ = resp.Body.Close()
-					release()
-				})
+				}
 			}
 			return resp, cleanup, nil
 		}
-		release()
-		if isInsufficientCreditsFailure(err) {
-			s.accounts.MarkAccountOutOfCredits(ctx, account.ID)
-			excluded[account.ID] = struct{}{}
-			lastErr = err
-			continue
-		}
 		if retryAfter, limited := isRateLimitFailure(err); limited {
 			s.accounts.MarkAccountCooldown(account.ID, retryAfter)
+			if excluded == nil {
+				excluded = make(map[int64]struct{}, 2)
+			}
 			excluded[account.ID] = struct{}{}
 			lastErr = err
 			continue
 		}
 		if isUnauthorizedFailure(err) {
-			if !refreshedOnce[account.ID] && canRefreshAccount(*account) {
+			if (refreshedOnce == nil || !refreshedOnce[account.ID]) && canRefreshAccount(*account) {
+				if refreshedOnce == nil {
+					refreshedOnce = make(map[int64]bool, 2)
+				}
 				refreshedOnce[account.ID] = true
 				refreshed, refreshErr := s.accounts.RefreshAccountForUnauthorized(ctx, account.ID, firstNonEmpty(account.AT, account.FlowBearer))
 				if refreshErr == nil && refreshed != nil && hasCurrentFlowBearer(*refreshed, time.Now().UTC()) {
@@ -886,12 +948,18 @@ func (s *StudioService) openPreferredStream(ctx context.Context, preferredClipID
 					continue
 				}
 			}
+			if excluded == nil {
+				excluded = make(map[int64]struct{}, 2)
+			}
 			excluded[account.ID] = struct{}{}
 			lastErr = err
 			continue
 		}
 		if isForbiddenFailure(err) {
 			s.accounts.MarkAccountCooldown(account.ID, 30*time.Second)
+			if excluded == nil {
+				excluded = make(map[int64]struct{}, 2)
+			}
 			excluded[account.ID] = struct{}{}
 			lastErr = err
 			continue
@@ -971,7 +1039,7 @@ func (s *StudioService) RemoveVocals(ctx context.Context, clipID string, opts ma
 
 func (s *StudioService) GetClipTranscription(ctx context.Context, clipID string) (map[string]any, error) {
 	var out map[string]any
-	err := s.withPreferredAccount(ctx, clipID, time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, clipID, func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetClipTranscriptionStatus(ctx, *account, clipID)
 		return err
@@ -1107,7 +1175,7 @@ func (s *StudioService) GenerateClipVideo(ctx context.Context, clipID string, op
 
 func (s *StudioService) GetVideoStatus(ctx context.Context, jobID string) (VideoJobStatus, error) {
 	var out VideoJobStatus
-	err := s.withLeasedAccount(ctx, time.Minute, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetVideoStatus(ctx, *account, jobID)
 		return err
@@ -1117,7 +1185,7 @@ func (s *StudioService) GetVideoStatus(ctx context.Context, jobID string) (Video
 
 func (s *StudioService) GetMusicVideoStatus(ctx context.Context, id string) (map[string]any, error) {
 	var out map[string]any
-	err := s.withLeasedAccount(ctx, time.Minute, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetMusicVideoStatus(ctx, *account, id)
 		return err
@@ -1127,7 +1195,7 @@ func (s *StudioService) GetMusicVideoStatus(ctx context.Context, id string) (map
 
 func (s *StudioService) GetSocialVideoQuota(ctx context.Context) (map[string]any, error) {
 	var out map[string]any
-	err := s.withLeasedAccount(ctx, time.Minute, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetSocialVideoQuota(ctx, *account)
 		return err
@@ -1144,7 +1212,7 @@ func (s *StudioService) GetUpstreamModelsCached(ctx context.Context, forceRefres
 	}
 	v, err, _ := s.upstreamModelsSF.Do("upstream_models", func() (any, error) {
 		var models []UpstreamModelInfo
-		err := s.withLeasedAccount(ctx, 30*time.Second, func(account *domain.Account, _ func()) error {
+		err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 			var err error
 			models, err = s.client.GetUpstreamModels(ctx, *account)
 			return err
@@ -1166,7 +1234,7 @@ func (s *StudioService) GetUpstreamModelsCached(ctx context.Context, forceRefres
 
 func (s *StudioService) ListAccountClips(ctx context.Context, limit, offset int, filter string) ([]ClipResult, error) {
 	var out []ClipResult
-	err := s.withLeasedAccount(ctx, time.Minute, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetAuthUserClips(ctx, *account, limit, offset, filter)
 		return err
@@ -1176,7 +1244,7 @@ func (s *StudioService) ListAccountClips(ctx context.Context, limit, offset int,
 
 func (s *StudioService) GetClipByID(ctx context.Context, clipID string) (*ClipResult, error) {
 	var out *ClipResult
-	err := s.withPreferredAccount(ctx, clipID, time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, clipID, func(account *domain.Account) error {
 		clips, err := s.client.GetClips(ctx, *account, []string{strings.TrimSpace(clipID)})
 		if err != nil {
 			return err
@@ -1195,7 +1263,7 @@ func (s *StudioService) GetClipByID(ctx context.Context, clipID string) (*ClipRe
 // songs__get_lyrics_timestamps.
 func (s *StudioService) GetClipLyricsTimestamps(ctx context.Context, clipID string) (map[string]any, error) {
 	var out map[string]any
-	err := s.withPreferredAccount(ctx, clipID, time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, clipID, func(account *domain.Account) error {
 		_, jobID, err := s.client.SendToolCall(ctx, *account, "", "songs__get_lyrics_timestamps", map[string]any{
 			"clip_id": strings.TrimSpace(clipID),
 		}, "lyria-4", false)
@@ -1208,7 +1276,7 @@ func (s *StudioService) GetClipLyricsTimestamps(ctx context.Context, clipID stri
 		}
 		out = res.ReturnContent
 		if out == nil {
-			out = map[string]any{"clip_id": clipID, "raw_events": res.RawEvents}
+			out = map[string]any{"clip_id": clipID}
 		}
 		return nil
 	})
@@ -1543,7 +1611,7 @@ func (s *StudioService) SetClipFavorite(ctx context.Context, clipID string, isFa
 
 func (s *StudioService) ListFavoriteClips(ctx context.Context, limit int) ([]ClipResult, error) {
 	var out []ClipResult
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetFavoriteClips(ctx, *account, limit)
 		return err
@@ -1553,7 +1621,7 @@ func (s *StudioService) ListFavoriteClips(ctx context.Context, limit int) ([]Cli
 
 func (s *StudioService) GetClipLineage(ctx context.Context, clipID string) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, clipID, time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, clipID, func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetClipLineage(ctx, *account, clipID)
 		return err
@@ -1563,7 +1631,7 @@ func (s *StudioService) GetClipLineage(ctx context.Context, clipID string) (any,
 
 func (s *StudioService) GetClipVersions(ctx context.Context, clipID string) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, clipID, time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, clipID, func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetClipVersions(ctx, *account, clipID)
 		return err
@@ -1573,7 +1641,7 @@ func (s *StudioService) GetClipVersions(ctx context.Context, clipID string) (any
 
 func (s *StudioService) SearchLibrary(ctx context.Context, kind, query string, limit int) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.SearchLibrary(ctx, *account, kind, query, limit)
 		return err
@@ -1583,7 +1651,7 @@ func (s *StudioService) SearchLibrary(ctx context.Context, kind, query string, l
 
 func (s *StudioService) ListConversations(ctx context.Context, limit, offset int) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.ListConversations(ctx, *account, limit, offset)
 		return err
@@ -1593,7 +1661,7 @@ func (s *StudioService) ListConversations(ctx context.Context, limit, offset int
 
 func (s *StudioService) GetConversation(ctx context.Context, conversationID string) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetConversation(ctx, *account, conversationID)
 		return err
@@ -1613,7 +1681,7 @@ func (s *StudioService) DeleteConversation(ctx context.Context, conversationID s
 
 func (s *StudioService) GetConversationRunningJob(ctx context.Context, conversationID string) (map[string]any, error) {
 	var out map[string]any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetConversationRunningJob(ctx, *account, conversationID)
 		return err
@@ -1623,7 +1691,7 @@ func (s *StudioService) GetConversationRunningJob(ctx context.Context, conversat
 
 func (s *StudioService) GetAccountSettings(ctx context.Context) (UserSafetySettings, error) {
 	var out UserSafetySettings
-	err := s.withPreferredAccount(ctx, "", 30*time.Second, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetUserSafetySettings(ctx, *account)
 		return err

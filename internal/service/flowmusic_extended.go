@@ -13,8 +13,15 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"flowmusic2api/internal/domain"
+)
+
+var (
+	jwtSubjectCache     sync.Map
+	jwtSubjectCacheSize atomic.Int64
 )
 
 // ImageUploadLimitBytes matches FlowMusic web's 5 MB image upload limit.
@@ -30,7 +37,14 @@ type ImageUploadResult struct {
 
 // extractJWTSubject decodes the JWT payload and extracts its `sub` claim (FlowMusic user UUID).
 func extractJWTSubject(jwt string) string {
-	parts := strings.SplitN(strings.TrimSpace(jwt), ".", 3)
+	trimmed := strings.TrimSpace(jwt)
+	if trimmed == "" {
+		return ""
+	}
+	if cached, ok := jwtSubjectCache.Load(trimmed); ok {
+		return cached.(string)
+	}
+	parts := strings.SplitN(trimmed, ".", 3)
 	if len(parts) < 2 {
 		return ""
 	}
@@ -49,7 +63,13 @@ func extractJWTSubject(jwt string) string {
 	if err := json.Unmarshal(data, &claims); err != nil {
 		return ""
 	}
-	return strings.TrimSpace(claims.Sub)
+	sub := strings.TrimSpace(claims.Sub)
+	if sub != "" && jwtSubjectCacheSize.Load() < maxSupabaseJWTCacheEntries {
+		if _, loaded := jwtSubjectCache.LoadOrStore(trimmed, sub); !loaded {
+			jwtSubjectCacheSize.Add(1)
+		}
+	}
+	return sub
 }
 
 // ResolveAccountUserID resolves the Supabase/FlowMusic user UUID from JWT `sub`,

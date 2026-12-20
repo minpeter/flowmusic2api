@@ -5,7 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,4 +115,133 @@ func BenchmarkAccountAcquireLeaseContended(b *testing.B) {
 			release()
 		}
 	})
+}
+
+func BenchmarkAccountAcquireReadContended(b *testing.B) {
+	ctx := context.Background()
+	dir := b.TempDir()
+	cfg := config.Config{
+		DataDir:              dir,
+		CacheDir:             filepath.Join(dir, "tmp"),
+		DatabaseDriver:       "sqlite",
+		DatabaseURL:          filepath.Join(dir, "bench-read.db"),
+		DefaultAdminUser:     "admin",
+		DefaultAdminPassword: "admin",
+		DefaultAPIKey:        "bench-key",
+		TokenRefreshLead:     time.Minute,
+		TokenRefreshInterval: time.Hour,
+		GenerationTimeout:    time.Minute,
+	}
+	db, err := store.New(ctx, cfg)
+	if err != nil {
+		b.Fatalf("store.New() err=%v", err)
+	}
+	b.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		b.Fatalf("Migrate() err=%v", err)
+	}
+	if err := db.EnsureDefaults(ctx); err != nil {
+		b.Fatalf("EnsureDefaults() err=%v", err)
+	}
+	for i := 0; i < 4; i++ {
+		if _, err := db.CreateAccount(ctx, domain.Account{
+			Email:        fmt.Sprintf("read-%d@example.test", i),
+			ProtocolMode: "bearer",
+			FlowBearer:   fmt.Sprintf("bearer-%d", i),
+		}); err != nil {
+			b.Fatalf("CreateAccount() err=%v", err)
+		}
+	}
+	accounts := NewAccountService(cfg, db, NewFlowMusicClient(cfg))
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			acc, err := accounts.AcquireReadAccount(ctx, 0, nil)
+			if err != nil || acc == nil {
+				b.Fatalf("AcquireReadAccount() err=%v", err)
+			}
+		}
+	})
+}
+
+func BenchmarkSanitizeOutboundCookie4KB(b *testing.B) {
+	chunk0 := strings.Repeat("A", 1800)
+	chunk1 := strings.Repeat("B", 1800)
+	cookie := fmt.Sprintf(
+		"mono_app=1; __cf_bm=abc123def456; _ga=GA1.1.123456.7890; sb-sb-auth-token.0=base64-%s; sb-sb-auth-token.1=%s; sb-refresh-token=ref123; cf_clearance=xyz789; locale=en-US",
+		chunk0, chunk1,
+	)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			out := sanitizeOutboundCookie(cookie)
+			if out == "" {
+				b.Fatal("empty cookie")
+			}
+		}
+	})
+}
+
+func BenchmarkGetHTTPClientCacheHit(b *testing.B) {
+	cfg := config.Config{UpstreamTimeout: 10 * time.Second}
+	client := NewFlowMusicClient(cfg)
+	proxyURL := "http://user:pass@10.10.10.1:8080"
+	// Warm the cache once.
+	if _, err := client.getHTTPClientForAccount(1, proxyURL); err != nil {
+		b.Fatalf("warm getHTTPClientForAccount err=%v", err)
+	}
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			c, err := client.getHTTPClientForAccount(1, proxyURL)
+			if err != nil || c == nil {
+				b.Fatalf("getHTTPClientForAccount err=%v", err)
+			}
+		}
+	})
+}
+
+func BenchmarkStreamToolCallResult150Events(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("event: conversation\ndata: {\"conversation_id\":\"conv-bench-1\"}\n\n")
+	sb.WriteString("event: part\ndata: {\"status\":\"start\",\"part\":{\"part_kind\":\"tool-call\",\"tool_name\":\"audio__apply_effect\",\"args\":{\"title\":\"Bench FX\"}}}\n\n")
+	for i := 0; i < 145; i++ {
+		fmt.Fprintf(&sb, "event: part\ndata: {\"status\":\"delta\",\"delta\":\"processing step %d of audio dsp pipeline...\",\"part\":{\"part_kind\":\"text\"}}\n\n", i)
+	}
+	sb.WriteString("event: part\ndata: {\"status\":\"end\",\"part\":{\"part_kind\":\"tool-return\",\"tool_name\":\"audio__apply_effect\",\"content\":{\"result_clip_id\":\"11111111-1111-1111-1111-111111111111\",\"operation_id\":\"op-bench-1\"}}}\n\n")
+	sb.WriteString("data: [DONE]\n\n")
+	payload := []byte(sb.String())
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{FlowMusicBaseURL: srv.URL, UpstreamTimeout: 5 * time.Second}
+	client := NewFlowMusicClient(cfg)
+	acc := domain.Account{ID: 1, FlowBearer: "test-token"}
+	ctx := context.Background()
+
+	var rawEventsJSONLen int
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := client.StreamToolCallResult(ctx, acc, "job-1", nil)
+		if err != nil || len(res.ClipIDs) != 1 {
+			b.Fatalf("StreamToolCallResult err=%v clips=%v", err, res.ClipIDs)
+		}
+		if i == 0 {
+			out := GenerationOutput{
+				ConversationID: res.ConversationID,
+				JobID:          res.JobID,
+				ClipIDs:        res.ClipIDs,
+				OperationIDs:   res.OperationIDs,
+				RawEvents:      res.RawEvents,
+			}
+			encoded, _ := json.Marshal(out)
+			rawEventsJSONLen = len(encoded)
+		}
+	}
+	b.ReportMetric(float64(rawEventsJSONLen), "response_json_B")
 }

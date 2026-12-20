@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"flowmusic2api/internal/config"
@@ -32,12 +33,13 @@ type AccountService struct {
 	db     *store.Store
 	client *FlowMusicClient
 
-	leaseMu        sync.Mutex
-	leases         map[int64][]leaseEntry
-	cooldowns      map[int64]time.Time
-	nextLeaseToken uint64
-	leaseNotify    chan struct{}
-	leaseWaiters   int
+	leaseMu         sync.Mutex
+	leases          map[int64][]leaseEntry
+	cooldowns       map[int64]time.Time
+	activeCooldowns atomic.Int32
+	nextLeaseToken  uint64
+	leaseNotify     chan struct{}
+	leaseWaiters    int
 
 	refreshSF        singleflight.Group
 	accountRefreshMu sync.Map // int64 -> *sync.Mutex
@@ -55,7 +57,7 @@ func NewAccountService(cfg config.Config, db *store.Store, client *FlowMusicClie
 		client:      client,
 		leases:      make(map[int64][]leaseEntry),
 		cooldowns:   make(map[int64]time.Time),
-		leaseNotify: make(chan struct{}),
+		leaseNotify: make(chan struct{}, 64),
 	}
 }
 
@@ -76,6 +78,7 @@ func (s *AccountService) MarkAccountCooldown(id int64, d time.Duration) {
 	if existing, ok := s.cooldowns[id]; !ok || until.After(existing) {
 		s.cooldowns[id] = until
 	}
+	s.activeCooldowns.Store(int32(len(s.cooldowns)))
 	s.leaseMu.Unlock()
 }
 
@@ -454,33 +457,36 @@ func (s *AccountService) AcquirePreferredLease(ctx context.Context, preferredAcc
 			continue
 		}
 
-		account := accounts[chosenIdx]
-		if strings.TrimSpace(account.ProxyURL) == "" {
-			account.ProxyURL = defaultProxy
+		accPtr := &accounts[chosenIdx]
+		if defaultProxy != "" && strings.TrimSpace(accPtr.ProxyURL) == "" {
+			copied := *accPtr
+			copied.ProxyURL = defaultProxy
+			accPtr = &copied
 		}
-		var once sync.Once
+		accountID := accPtr.ID
+		var released atomic.Bool
 		release := func() {
-			once.Do(func() {
-				s.releaseLeaseToken(account.ID, leaseToken)
-			})
+			if released.CompareAndSwap(false, true) {
+				s.releaseLeaseToken(accountID, leaseToken)
+			}
 		}
 
-		if refreshEnabled && account.AutoRefreshEnabled && canRefreshAccount(account) && shouldRefreshAccount(account, refreshLead, now) {
-			refreshed, err := s.RefreshAccountIfNeeded(ctx, account.ID, refreshLead)
+		if refreshEnabled && accPtr.AutoRefreshEnabled && canRefreshAccount(*accPtr) && shouldRefreshAccount(*accPtr, refreshLead, now) {
+			refreshed, err := s.RefreshAccountIfNeeded(ctx, accountID, refreshLead)
 			if err != nil {
 				lastErr = err
-				if hasCurrentFlowBearer(account, now) {
-					return &account, release, nil
+				if hasCurrentFlowBearer(*accPtr, now) {
+					return accPtr, release, nil
 				}
 				release()
 				if skipped == nil {
 					skipped = make(map[int64]struct{}, 4)
 				}
-				skipped[account.ID] = struct{}{}
+				skipped[accountID] = struct{}{}
 				continue
 			}
 			if refreshed != nil && hasCurrentFlowBearer(*refreshed, now) {
-				if strings.TrimSpace(refreshed.ProxyURL) == "" {
+				if defaultProxy != "" && strings.TrimSpace(refreshed.ProxyURL) == "" {
 					refreshed.ProxyURL = defaultProxy
 				}
 				return refreshed, release, nil
@@ -489,12 +495,129 @@ func (s *AccountService) AcquirePreferredLease(ctx context.Context, preferredAcc
 			if skipped == nil {
 				skipped = make(map[int64]struct{}, 4)
 			}
-			skipped[account.ID] = struct{}{}
+			skipped[accountID] = struct{}{}
 			continue
 		}
 
-		return &account, release, nil
+		return accPtr, release, nil
 	}
+}
+
+// AcquireReadAccount selects a usable non-cooldown account for read-only metadata,
+// discovery, library, or audio download requests WITHOUT consuming a generation
+// concurrency lease slot. When no cooldowns are active, selection is lock-free.
+func (s *AccountService) AcquireReadAccount(ctx context.Context, preferredAccountID int64, excluded map[int64]struct{}) (*domain.Account, error) {
+	var skipped map[int64]struct{}
+	var lastErr error
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		accounts, err := s.db.GetActiveAccountsSnapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		pollingMode := s.isPollingCallMode(ctx)
+		refreshEnabled, refreshLead := s.tokenRefreshPolicy(ctx)
+		defaultProxy := s.effectiveDefaultProxy(ctx)
+		now := time.Now().UTC()
+
+		chosenIdx := s.selectReadCandidate(accounts, preferredAccountID, excluded, skipped, pollingMode, refreshEnabled, refreshLead, now)
+		if chosenIdx < 0 {
+			if lastErr != nil {
+				return nil, fmt.Errorf("no active FlowMusic account with usable Bearer token; last refresh error: %w", lastErr)
+			}
+			return nil, fmt.Errorf("no active FlowMusic account with usable Bearer token")
+		}
+
+		accPtr := &accounts[chosenIdx]
+		if defaultProxy != "" && strings.TrimSpace(accPtr.ProxyURL) == "" {
+			copied := *accPtr
+			copied.ProxyURL = defaultProxy
+			accPtr = &copied
+		}
+		accountID := accPtr.ID
+
+		if refreshEnabled && accPtr.AutoRefreshEnabled && canRefreshAccount(*accPtr) && shouldRefreshAccount(*accPtr, refreshLead, now) {
+			refreshed, err := s.RefreshAccountIfNeeded(ctx, accountID, refreshLead)
+			if err != nil {
+				lastErr = err
+				if hasCurrentFlowBearer(*accPtr, now) {
+					return accPtr, nil
+				}
+				if skipped == nil {
+					skipped = make(map[int64]struct{}, 4)
+				}
+				skipped[accountID] = struct{}{}
+				continue
+			}
+			if refreshed != nil && hasCurrentFlowBearer(*refreshed, now) {
+				if defaultProxy != "" && strings.TrimSpace(refreshed.ProxyURL) == "" {
+					refreshed.ProxyURL = defaultProxy
+				}
+				return refreshed, nil
+			}
+			if skipped == nil {
+				skipped = make(map[int64]struct{}, 4)
+			}
+			skipped[accountID] = struct{}{}
+			continue
+		}
+
+		return accPtr, nil
+	}
+}
+
+func (s *AccountService) selectReadCandidate(
+	accounts []domain.Account,
+	preferredAccountID int64,
+	excluded map[int64]struct{},
+	skipped map[int64]struct{},
+	pollingMode bool,
+	refreshEnabled bool,
+	refreshLead time.Duration,
+	now time.Time,
+) int {
+	hasCooldowns := s.activeCooldowns.Load() > 0
+	if hasCooldowns {
+		s.leaseMu.Lock()
+		defer s.leaseMu.Unlock()
+	}
+	chosenIdx := -1
+	for i := range accounts {
+		account := &accounts[i]
+		if excluded != nil {
+			if _, skip := excluded[account.ID]; skip {
+				continue
+			}
+		}
+		if skipped != nil {
+			if _, skip := skipped[account.ID]; skip {
+				continue
+			}
+		}
+		usableNow := hasCurrentFlowBearerPtr(account, now)
+		refreshable := refreshEnabled && account.AutoRefreshEnabled && canRefreshAccountPtr(account) && shouldRefreshAccountPtr(account, refreshLead, now)
+		if !usableNow && !refreshable {
+			continue
+		}
+		if hasCooldowns {
+			if until, ok := s.cooldowns[account.ID]; ok {
+				if until.After(now) {
+					continue
+				}
+				delete(s.cooldowns, account.ID)
+				s.activeCooldowns.Store(int32(len(s.cooldowns)))
+			}
+		}
+		if preferredAccountID > 0 && account.ID == preferredAccountID {
+			return i
+		}
+		if chosenIdx < 0 || candidateBetterPtr(account, &accounts[chosenIdx], pollingMode) {
+			chosenIdx = i
+		}
+	}
+	return chosenIdx
 }
 
 func accountHasInsufficientCredits(account domain.Account) bool {
@@ -529,12 +652,13 @@ func (s *AccountService) selectAndLeaseCandidate(
 		s.leases = make(map[int64][]leaseEntry)
 	}
 	if s.leaseNotify == nil {
-		s.leaseNotify = make(chan struct{})
+		s.leaseNotify = make(chan struct{}, 64)
 	}
 	waitCh = s.leaseNotify
 
+	hasCooldowns := s.activeCooldowns.Load() > 0
 	for i := range accounts {
-		account := accounts[i]
+		account := &accounts[i]
 		if excluded != nil {
 			if _, skip := excluded[account.ID]; skip {
 				continue
@@ -545,24 +669,27 @@ func (s *AccountService) selectAndLeaseCandidate(
 				continue
 			}
 		}
-		if requireCredits && accountHasInsufficientCredits(account) {
+		if requireCredits && accountHasInsufficientCreditsPtr(account) {
 			continue
 		}
-		usableNow := hasCurrentFlowBearer(account, now)
-		refreshable := refreshEnabled && account.AutoRefreshEnabled && canRefreshAccount(account) && shouldRefreshAccount(account, refreshLead, now)
+		usableNow := hasCurrentFlowBearerPtr(account, now)
+		refreshable := refreshEnabled && account.AutoRefreshEnabled && canRefreshAccountPtr(account) && shouldRefreshAccountPtr(account, refreshLead, now)
 		if !usableNow && !refreshable {
 			continue
 		}
 
-		if until, ok := s.cooldowns[account.ID]; ok {
-			if until.After(now) {
-				anyAtCapacity = true
-				if earliestExpiry.IsZero() || until.Before(earliestExpiry) {
-					earliestExpiry = until
+		if hasCooldowns {
+			if until, ok := s.cooldowns[account.ID]; ok {
+				if until.After(now) {
+					anyAtCapacity = true
+					if earliestExpiry.IsZero() || until.Before(earliestExpiry) {
+						earliestExpiry = until
+					}
+					continue
 				}
-				continue
+				delete(s.cooldowns, account.ID)
+				s.activeCooldowns.Store(int32(len(s.cooldowns)))
 			}
-			delete(s.cooldowns, account.ID)
 		}
 
 		active := s.pruneLocked(account.ID, now)
@@ -583,7 +710,7 @@ func (s *AccountService) selectAndLeaseCandidate(
 		}
 
 		inflight := len(active)
-		if chosenIdx < 0 || inflight < bestInFlight || (inflight == bestInFlight && candidateBetter(account, accounts[chosenIdx], pollingMode)) {
+		if chosenIdx < 0 || inflight < bestInFlight || (inflight == bestInFlight && candidateBetterPtr(account, &accounts[chosenIdx], pollingMode)) {
 			chosenIdx = i
 			bestInFlight = inflight
 		}
@@ -608,6 +735,10 @@ func (s *AccountService) selectAndLeaseCandidate(
 }
 
 func candidateBetter(left, right domain.Account, pollingMode bool) bool {
+	return candidateBetterPtr(&left, &right, pollingMode)
+}
+
+func candidateBetterPtr(left, right *domain.Account, pollingMode bool) bool {
 	if pollingMode {
 		// Preserve SQL ORDER BY last_used_at ASC, id ASC (earlier slice index wins).
 		return false
@@ -618,12 +749,29 @@ func candidateBetter(left, right domain.Account, pollingMode bool) bool {
 	if left.ErrorCount != right.ErrorCount {
 		return left.ErrorCount < right.ErrorCount
 	}
-	leftUsed := accountUsedAt(left)
-	rightUsed := accountUsedAt(right)
+	leftUsed := accountUsedAtPtr(left)
+	rightUsed := accountUsedAtPtr(right)
 	if !leftUsed.Equal(rightUsed) {
 		return leftUsed.Before(rightUsed)
 	}
 	return left.ID < right.ID
+}
+
+func accountHasInsufficientCreditsPtr(account *domain.Account) bool {
+	if account.Credits > 0 && account.Credits < minGenerationCredits {
+		return true
+	}
+	if account.Credits <= 0 && account.CreditsUpdatedAt != nil {
+		return true
+	}
+	return false
+}
+
+func accountUsedAtPtr(account *domain.Account) time.Time {
+	if account.LastUsedAt == nil {
+		return time.Time{}
+	}
+	return account.LastUsedAt.UTC()
 }
 
 func (s *AccountService) acquireExcluding(ctx context.Context, excluded map[int64]struct{}) (*domain.Account, error) {
@@ -716,8 +864,10 @@ func (s *AccountService) releaseLeaseToken(id int64, token uint64) {
 	if removed {
 		s.leases[id] = entries
 		if s.leaseWaiters > 0 && s.leaseNotify != nil {
-			close(s.leaseNotify)
-			s.leaseNotify = make(chan struct{})
+			select {
+			case s.leaseNotify <- struct{}{}:
+			default:
+			}
 		}
 	}
 	s.leaseMu.Unlock()
@@ -886,6 +1036,10 @@ func nullableTimeArg(t *time.Time) any {
 }
 
 func hasCurrentFlowBearer(account domain.Account, now time.Time) bool {
+	return hasCurrentFlowBearerPtr(&account, now)
+}
+
+func hasCurrentFlowBearerPtr(account *domain.Account, now time.Time) bool {
 	bearer := normalizeBearerToken(firstNonEmpty(account.AT, account.FlowBearer))
 	if bearer == "" {
 		return false
@@ -900,18 +1054,26 @@ func hasCurrentFlowBearer(account domain.Account, now time.Time) bool {
 }
 
 func canRefreshAccount(account domain.Account) bool {
+	return canRefreshAccountPtr(&account)
+}
+
+func canRefreshAccountPtr(account *domain.Account) bool {
 	mode := strings.ToLower(strings.TrimSpace(account.ProtocolMode))
 	switch mode {
 	case "protocol", "cookie", "cookies":
 		return strings.TrimSpace(account.Cookies) != ""
 	case "bearer", "at", "access_token", "flow_bearer":
-		return hasRefreshCredentials(account)
+		return hasRefreshCredentialsPtr(account)
 	default:
-		return hasRefreshCredentials(account)
+		return hasRefreshCredentialsPtr(account)
 	}
 }
 
 func hasRefreshCredentials(account domain.Account) bool {
+	return hasRefreshCredentialsPtr(&account)
+}
+
+func hasRefreshCredentialsPtr(account *domain.Account) bool {
 	return strings.TrimSpace(account.RefreshToken) != "" ||
 		strings.TrimSpace(account.ProviderToken) != "" ||
 		strings.TrimSpace(account.ProviderRefreshToken) != "" ||
@@ -919,6 +1081,10 @@ func hasRefreshCredentials(account domain.Account) bool {
 }
 
 func shouldRefreshAccount(account domain.Account, lead time.Duration, now time.Time) bool {
+	return shouldRefreshAccountPtr(&account, lead, now)
+}
+
+func shouldRefreshAccountPtr(account *domain.Account, lead time.Duration, now time.Time) bool {
 	if strings.TrimSpace(firstNonEmpty(account.FlowBearer, account.AT)) == "" {
 		return true
 	}

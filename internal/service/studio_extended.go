@@ -431,7 +431,7 @@ func (s *StudioService) ListProducerTools(ctx context.Context, includeUpstream b
 	}
 	if includeUpstream {
 		var upstream any
-		err := s.withPreferredAccount(ctx, "", 30*time.Second, false, func(account *domain.Account, _ func()) error {
+		err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 			var err error
 			upstream, err = s.client.GetProducerTools(ctx, *account)
 			return err
@@ -610,7 +610,7 @@ func (s *StudioService) SetClipPreference(ctx context.Context, clipID string, pr
 
 func (s *StudioService) GetConversationUsage(ctx context.Context, conversationID string) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetConversationUsage(ctx, *account, conversationID)
 		return err
@@ -620,7 +620,7 @@ func (s *StudioService) GetConversationUsage(ctx context.Context, conversationID
 
 func (s *StudioService) GetConversationClipCount(ctx context.Context, conversationID string) (map[string]any, error) {
 	var out map[string]any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetConversationClipCount(ctx, *account, conversationID)
 		return err
@@ -632,7 +632,7 @@ func (s *StudioService) GetConversationClipCount(ctx context.Context, conversati
 
 func (s *StudioService) ListPlaylists(ctx context.Context, limit, offset int, publicOnly bool) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.ListUserPlaylists(ctx, *account, limit, offset, publicOnly)
 		return err
@@ -652,7 +652,7 @@ func (s *StudioService) CreatePlaylist(ctx context.Context, name, description, p
 
 func (s *StudioService) GetPlaylist(ctx context.Context, playlistID string, limit, offset int) (map[string]any, error) {
 	var out map[string]any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetPlaylist(ctx, *account, playlistID, limit, offset)
 		return err
@@ -724,7 +724,7 @@ func (s *StudioService) SetPlaylistFavorite(ctx context.Context, playlistID stri
 
 func (s *StudioService) ListProjects(ctx context.Context, limit, offset int) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.ListProjects(ctx, *account, limit, offset)
 		return err
@@ -744,7 +744,7 @@ func (s *StudioService) CreateProject(ctx context.Context, title, description st
 
 func (s *StudioService) GetProject(ctx context.Context, projectID string) (map[string]any, error) {
 	var out map[string]any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetProject(ctx, *account, projectID)
 		return err
@@ -774,7 +774,7 @@ func (s *StudioService) DeleteProject(ctx context.Context, projectID string) (ma
 
 func (s *StudioService) GetProjectClipIDs(ctx context.Context, projectID string) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetProjectClipIDs(ctx, *account, projectID)
 		return err
@@ -784,7 +784,7 @@ func (s *StudioService) GetProjectClipIDs(ctx context.Context, projectID string)
 
 func (s *StudioService) GetProjectConversations(ctx context.Context, projectID string) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetProjectConversations(ctx, *account, projectID)
 		return err
@@ -796,7 +796,7 @@ func (s *StudioService) GetProjectConversations(ctx context.Context, projectID s
 
 func (s *StudioService) GetTrendingPlaylists(ctx context.Context, period string, limit, offset int) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetTrendingPlaylists(ctx, *account, period, limit, offset)
 		return err
@@ -806,7 +806,7 @@ func (s *StudioService) GetTrendingPlaylists(ctx context.Context, period string,
 
 func (s *StudioService) GetFeaturedPlaylists(ctx context.Context) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetFeaturedPlaylists(ctx, *account)
 		return err
@@ -816,7 +816,7 @@ func (s *StudioService) GetFeaturedPlaylists(ctx context.Context) (any, error) {
 
 func (s *StudioService) GetFeaturedClips(ctx context.Context, filter string, limit, offset int) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetFeaturedClips(ctx, *account, filter, limit, offset)
 		return err
@@ -826,7 +826,7 @@ func (s *StudioService) GetFeaturedClips(ctx context.Context, filter string, lim
 
 func (s *StudioService) GetSuggestions(ctx context.Context) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetSuggestions(ctx, *account)
 		return err
@@ -838,7 +838,7 @@ func (s *StudioService) GetSuggestions(ctx context.Context) (any, error) {
 
 func (s *StudioService) GetMonoAudioLibrary(ctx context.Context, assetType string, limit int) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetMonoAudioLibrary(ctx, *account, assetType, limit)
 		return err
@@ -848,7 +848,7 @@ func (s *StudioService) GetMonoAudioLibrary(ctx context.Context, assetType strin
 
 func (s *StudioService) GetMonoTextLibrary(ctx context.Context, assetType string, limit int) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetMonoTextLibrary(ctx, *account, assetType, limit)
 		return err
@@ -858,7 +858,7 @@ func (s *StudioService) GetMonoTextLibrary(ctx context.Context, assetType string
 
 func (s *StudioService) GetMonoPersona(ctx context.Context) (any, error) {
 	var out any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetMonoPersona(ctx, *account)
 		return err
@@ -878,7 +878,7 @@ func (s *StudioService) UpdateMonoPersona(ctx context.Context, body map[string]a
 
 func (s *StudioService) GetCustomInstructions(ctx context.Context) (map[string]any, error) {
 	var out map[string]any
-	err := s.withPreferredAccount(ctx, "", time.Minute, false, func(account *domain.Account, _ func()) error {
+	err := s.withReadAccount(ctx, "", func(account *domain.Account) error {
 		var err error
 		out, err = s.client.GetCustomInstructions(ctx, *account)
 		return err

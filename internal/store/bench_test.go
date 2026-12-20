@@ -118,6 +118,25 @@ func BenchmarkSQLiteConcurrentWrites(b *testing.B) {
 	b.ReportMetric(float64(busyErrs.Load()), "write_errors")
 }
 
+func BenchmarkGetClipOwnerCached(b *testing.B) {
+	ctx := context.Background()
+	db := newBenchStore(b)
+	const clipID = "de9b6cee-c931-43bb-b8a1-119e532c37f0"
+	if err := db.RecordClipOwner(ctx, clipID, 42); err != nil {
+		b.Fatalf("RecordClipOwner() err=%v", err)
+	}
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			owner, ok, err := db.GetClipOwner(ctx, clipID)
+			if err != nil || !ok || owner != 42 {
+				b.Fatalf("GetClipOwner() owner=%d ok=%v err=%v", owner, ok, err)
+			}
+		}
+	})
+}
+
 func newBenchStore(b *testing.B) *Store {
 	b.Helper()
 	ctx := context.Background()

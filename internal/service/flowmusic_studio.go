@@ -180,17 +180,29 @@ func (c *FlowMusicClient) StreamToolCallResult(
 	onEvent func(ConversationStreamEvent),
 ) (ToolCallStreamResult, error) {
 	out := ToolCallStreamResult{JobID: jobID}
-	streamRes, err := c.StreamMessagesWithEvents(ctx, account, jobID, func(ev ConversationStreamEvent) {
+	streamRes, err := c.streamMessages(ctx, account, jobID, func(ev ConversationStreamEvent) {
 		if onEvent != nil {
 			onEvent(ev)
 		}
 		if ev.Event == "conversation_id" {
-			var p map[string]any
+			var p struct {
+				ID             string `json:"id"`
+				ConversationID string `json:"conversation_id"`
+			}
 			if json.Unmarshal([]byte(ev.Data), &p) == nil {
-				if id := firstNonEmpty(findString(p, "id"), findString(p, "conversation_id")); id != "" {
+				if id := firstNonEmpty(strings.TrimSpace(p.ID), strings.TrimSpace(p.ConversationID)); id != "" {
 					out.ConversationID = id
 				}
 			}
+			return
+		}
+		// Skip streaming text-delta frames that carry no tool-return or metadata IDs.
+		if ev.Status == "delta" && (ev.PartKind == "text" || ev.PartKind == "") &&
+			!strings.Contains(ev.Data, "tool-return") &&
+			!strings.Contains(ev.Data, "song_plan") &&
+			!strings.Contains(ev.Data, "lyrics_id") &&
+			!strings.Contains(ev.Data, "conversation_id") {
+			return
 		}
 		var payload map[string]any
 		if json.Unmarshal([]byte(ev.Data), &payload) != nil {
@@ -259,7 +271,7 @@ func (c *FlowMusicClient) StreamToolCallResult(
 		if lid := findString(payload, "lyrics_id"); lid != "" && out.LyricsID == "" {
 			out.LyricsID = lid
 		}
-	})
+	}, onEvent != nil)
 	out.RawEvents = streamRes.RawEvents
 	out.OperationIDs = uniqueStrings(append(out.OperationIDs, streamRes.OperationIDs...))
 	out.ClipIDs = uniqueStrings(append(out.ClipIDs, streamRes.ClipIDs...))

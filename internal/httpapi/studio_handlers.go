@@ -33,7 +33,7 @@ func validateClipID(clipID string) error {
 // to accurate HTTP status codes instead of collapsing everything to 502 Bad Gateway.
 func writeStudioError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, svc.ErrInvalidInput):
+	case errors.Is(err, svc.ErrInvalidInput), svc.IsModerationForbidden(err):
 		writeOpenAIError(w, http.StatusBadRequest, err)
 		return
 	case errors.Is(err, svc.ErrCreditBudgetExceeded):

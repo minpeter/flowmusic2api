@@ -31,7 +31,7 @@ type GenerationOutput struct {
 	OperationIDs   []string     `json:"operation_ids,omitempty"`
 	ClipIDs        []string     `json:"clip_ids"`
 	Clips          []ClipOutput `json:"clips"`
-	RawEvents      []string     `json:"raw_events,omitempty"`
+	RawEvents      []string     `json:"-"`
 	GeneratedRaw   string       `json:"generated_raw,omitempty"`
 }
 
@@ -676,7 +676,11 @@ func streamAudioDiagnostics(stream ConversationResult) (bool, string) {
 			}
 		}
 	}
-	return hasToolCall, strings.TrimSpace(strings.Join(texts, ""))
+	summary := strings.TrimSpace(strings.Join(texts, ""))
+	if summary == "" && stream.HasTextReply {
+		summary = "assistant_text_reply"
+	}
+	return hasToolCall, summary
 }
 
 type generationRuntimeConfig struct {
@@ -775,8 +779,43 @@ func isUnauthorizedFailure(err error) bool {
 	return strings.Contains(text, "http 401") || strings.Contains(text, "unauthorized")
 }
 
+// IsModerationForbidden reports whether an upstream HTTP 403 is a FlowMusic
+// content/text moderation rejection rather than an account/WAF/Cloudflare block.
+// Such rejections must NOT put healthy accounts into a 30s cooldown or fail over.
+func IsModerationForbidden(err error) bool {
+	if err == nil {
+		return false
+	}
+	var upstreamErr *upstreamHTTPError
+	if !errors.As(err, &upstreamErr) || upstreamErr.StatusCode != http.StatusForbidden {
+		return false
+	}
+	body := strings.TrimSpace(upstreamErr.Body)
+	if !strings.HasPrefix(body, "{") {
+		return false
+	}
+	lower := strings.ToLower(body)
+	for _, marker := range []string{
+		"flagged by moderation",
+		"moderation",
+		"cannot be used",
+		"content_policy",
+		"policy violation",
+		"inappropriate",
+		"unsafe content",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func isForbiddenFailure(err error) bool {
 	if err == nil {
+		return false
+	}
+	if IsModerationForbidden(err) {
 		return false
 	}
 	var upstreamErr *upstreamHTTPError

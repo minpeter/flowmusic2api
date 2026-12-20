@@ -40,8 +40,10 @@ type Store struct {
 	readDB  *sql.DB
 	dialect string
 
-	bindCache sync.Map
-	sf        singleflight.Group
+	bindCache          sync.Map
+	clipOwnerCache     sync.Map
+	clipOwnerCacheSize atomic.Int64
+	sf                 singleflight.Group
 
 	adminCfgCache   atomic.Pointer[cachedItem[domain.AdminConfig]]
 	cacheCfgCache   atomic.Pointer[cachedItem[domain.CacheConfig]]
