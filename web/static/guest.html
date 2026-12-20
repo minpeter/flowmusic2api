@@ -275,7 +275,7 @@ function renderModels(ms) {
   const list = (Array.isArray(ms) && ms.length ? ms : [
     { id: 'lyria-4', description: 'Lyria 4 最新旗舰模型（48kHz，最高 5 分钟）' },
     { id: 'lyria-4-fast', description: 'Lyria 4 快速编排模式（producer:fast）' },
-    { id: 'lyria', description: 'Lyria 3.5 经典旗舰模型（44.1kHz，最高 4 分钟）' },
+    { id: 'lyria', description: 'Lyria 3.5 经典旗舰模型（48kHz，最高 4 分钟）' },
     { id: 'lyria-fast', description: 'Lyria 3.5 快速编排模式（producer:fast）' }
   ]).filter((x) => x && !x.is_alias && !hidden.has(String(x.id || '').toLowerCase()));
   if (!list.some((x) => x.id === model) && list[0]) model = list[0].id;

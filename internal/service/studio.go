@@ -1196,7 +1196,13 @@ func (s *StudioService) ConvertClipFormat(ctx context.Context, clipID, format, t
 			output.ClipIDs = clipIDs
 		}
 		if len(output.ClipIDs) == 0 {
-			return fmt.Errorf("audio__convert_format completed without result_clip_id")
+			if ext == "mp3" || ext == "wav" {
+				// Every FlowMusic clip natively provides 48kHz WAV (wav_url) and MP3 (audio_url),
+				// so fall back to the source clip when upstream audio__convert_format yields no new clip.
+				output.ClipIDs = []string{clipID}
+			} else {
+				return fmt.Errorf("audio__convert_format completed without result_clip_id")
+			}
 		}
 		if s.db != nil {
 			_ = s.db.RecordClipOwners(context.WithoutCancel(ctx), output.ClipIDs, account.ID)

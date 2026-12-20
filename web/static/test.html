@@ -991,7 +991,7 @@ async function loadModels(showToast = false) {
     ST.models = list.length ? list : [
       { id: 'lyria-4', description: 'Latest flagship model (Lyria 4, 48kHz, up to 307s)' },
       { id: 'lyria-4-fast', description: 'Lyria 4 fast orchestration (producer:fast)' },
-      { id: 'lyria', description: 'Lyria 3.5 flagship (44.1kHz, up to 240s)' },
+      { id: 'lyria', description: 'Lyria 3.5 flagship (48kHz, up to 240s)' },
       { id: 'lyria-fast', description: 'Lyria 3.5 fast orchestration (producer:fast)' }
     ];
     if (!ST.models.some((m) => m.id === ST.selectedModel)) ST.selectedModel = ST.models[0].id;
