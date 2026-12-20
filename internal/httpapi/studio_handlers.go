@@ -239,6 +239,9 @@ func (s *Server) streamStudioOperation(r *http.Request, w http.ResponseWriter, r
 	if interval <= 0 {
 		interval = 15 * time.Second
 	}
+	// Flush an initial SSE keepalive frame immediately so reverse proxies / gateways
+	// observe response headers right away and commit the stream before generation starts.
+	writePing()
 	keepaliveDone := make(chan struct{})
 	keepaliveStopped := make(chan struct{})
 	go func() {
