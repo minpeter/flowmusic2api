@@ -41,14 +41,21 @@ type vertexPredictInstance struct {
 }
 
 type vertexPredictParameters struct {
-	SampleCount    int    `json:"sample_count,omitempty"`
-	OutputMimeType string `json:"output_mime_type,omitempty"`
-	MimeType       string `json:"mime_type,omitempty"`
-	AudioFormat    string `json:"audio_format,omitempty"`
-	Mode           string `json:"mode,omitempty"`
-	Protocol       string `json:"protocol,omitempty"`
-	DryRun         bool   `json:"dry_run,omitempty"`
-	MaxCredits     *int   `json:"max_credits,omitempty"`
+	SampleCount     int      `json:"sample_count,omitempty"`
+	OutputMimeType  string   `json:"output_mime_type,omitempty"`
+	MimeType        string   `json:"mime_type,omitempty"`
+	AudioFormat     string   `json:"audio_format,omitempty"`
+	Mode            string   `json:"mode,omitempty"`
+	Protocol        string   `json:"protocol,omitempty"`
+	DryRun          bool     `json:"dry_run,omitempty"`
+	MaxCredits      *int     `json:"max_credits,omitempty"`
+	DurationSeconds int      `json:"duration_seconds,omitempty"`
+	DurationS       *float64 `json:"duration_s,omitempty"`
+	BPM             int      `json:"bpm,omitempty"`
+	Seed            *int64   `json:"seed,omitempty"`
+	Instrumental    bool     `json:"instrumental,omitempty"`
+	NegativePrompt  string   `json:"negative_prompt,omitempty"`
+	PromptStrength  *float64 `json:"prompt_strength,omitempty"`
 }
 
 type vertexPredictRequest struct {
@@ -107,6 +114,27 @@ func (s *Server) handleVertexPredict(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	inst := req.Instances[0]
+	if inst.DurationSeconds == 0 && req.Parameters.DurationSeconds > 0 {
+		inst.DurationSeconds = req.Parameters.DurationSeconds
+	}
+	if inst.DurationS == nil && req.Parameters.DurationS != nil {
+		inst.DurationS = req.Parameters.DurationS
+	}
+	if inst.BPM == 0 && req.Parameters.BPM > 0 {
+		inst.BPM = req.Parameters.BPM
+	}
+	if inst.Seed == nil && req.Parameters.Seed != nil {
+		inst.Seed = req.Parameters.Seed
+	}
+	if !inst.Instrumental && req.Parameters.Instrumental {
+		inst.Instrumental = true
+	}
+	if strings.TrimSpace(inst.NegativePrompt) == "" && strings.TrimSpace(req.Parameters.NegativePrompt) != "" {
+		inst.NegativePrompt = req.Parameters.NegativePrompt
+	}
+	if inst.PromptStrength == nil && req.Parameters.PromptStrength != nil {
+		inst.PromptStrength = req.Parameters.PromptStrength
+	}
 	prompt := sanitizeGenerationPrompt(inst.Prompt)
 	hasRefClip := strings.TrimSpace(inst.ReferenceClipID) != "" || len(inst.ReferenceClipIDs) > 0
 	if prompt == "" && strings.TrimSpace(inst.Lyrics) == "" && strings.TrimSpace(inst.SongPlanID) == "" && !hasRefClip {

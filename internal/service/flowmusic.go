@@ -895,6 +895,7 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 	scanner.Buffer(buf, 8*1024*1024)
 	var currentEvent string
 	var textBuf strings.Builder
+	var fallbackPartText string
 	const maxTextReplyBytes = 32 * 1024
 	appendReplyText := func(chunk string) {
 		if chunk == "" || textBuf.Len() >= maxTextReplyBytes {
@@ -905,6 +906,15 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 			chunk = chunk[:remaining]
 		}
 		_, _ = textBuf.WriteString(chunk)
+	}
+	setFallbackReplyText := func(content string) {
+		if content == "" || strings.Contains(content, "<ui-hidden>") {
+			return
+		}
+		if len(content) > maxTextReplyBytes {
+			content = content[:maxTextReplyBytes]
+		}
+		fallbackPartText = content
 	}
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -927,13 +937,19 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 		// and carry no clip/operation IDs or tool returns. Skip generic map unmarshaling,
 		// deep tree walks, and RawEvents bloat while preserving the text reply cheaply.
 		if isFastTextDeltaFrame(currentEvent, data) {
-			result.HasTextReply = true
-			if textBuf.Len() < maxTextReplyBytes || (emitTextDeltas && onEvent != nil) {
-				ev, rawDelta := parseFastTextDeltaRaw(currentEvent, data)
-				appendReplyText(rawDelta)
-				if emitTextDeltas && onEvent != nil {
-					onEvent(ev)
+			ev, rawDelta, rawContent, partKind := parseFastTextDeltaRaw(currentEvent, data)
+			isUserEcho := partKind == "user-prompt" || strings.Contains(rawDelta, "<ui-hidden>") || strings.Contains(rawContent, "<ui-hidden>")
+			if !isUserEcho {
+				if rawDelta != "" {
+					result.HasTextReply = true
+					appendReplyText(rawDelta)
+				} else if rawContent != "" && (partKind == "" || partKind == "text") {
+					result.HasTextReply = true
+					setFallbackReplyText(rawContent)
 				}
+			}
+			if emitTextDeltas && onEvent != nil && !isUserEcho {
+				onEvent(ev)
 			}
 			continue
 		}
@@ -946,10 +962,11 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 			if payloadMap, ok := parsed.(map[string]any); ok {
 				event := parseConversationStreamEventFromMap(currentEvent, data, payloadMap)
 				if event.PartKind == "text" {
-					if event.TextDelta != "" {
-						appendReplyText(event.TextDelta)
-					} else if event.TextContent != "" && textBuf.Len() == 0 {
-						appendReplyText(event.TextContent)
+					if rawDelta, _ := payloadMap["delta"].(string); rawDelta != "" && !strings.Contains(rawDelta, "<ui-hidden>") {
+						result.HasTextReply = true
+						appendReplyText(rawDelta)
+					} else if event.TextContent != "" {
+						setFallbackReplyText(event.TextContent)
 					}
 				}
 				for _, id := range event.OperationIDs {
@@ -978,7 +995,11 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 			break
 		}
 	}
-	result.TextReply = strings.TrimSpace(textBuf.String())
+	if reply := strings.TrimSpace(textBuf.String()); reply != "" {
+		result.TextReply = reply
+	} else if reply := strings.TrimSpace(fallbackPartText); reply != "" {
+		result.TextReply = reply
+	}
 	if err := scanner.Err(); err != nil {
 		if idleTimedOut.Load() {
 			return result, fmt.Errorf("stream messages idle timeout after %s", idleTimeout)
@@ -1003,32 +1024,33 @@ func isFastTextDeltaFrame(eventName, data string) bool {
 	return true
 }
 
-func parseFastTextDeltaRaw(eventName, data string) (ConversationStreamEvent, string) {
+func parseFastTextDeltaRaw(eventName, data string) (ConversationStreamEvent, string, string, string) {
 	var env struct {
 		Status string `json:"status"`
 		Delta  string `json:"delta"`
 		Part   struct {
-			Content string `json:"content"`
+			PartKind string `json:"part_kind"`
+			Content  string `json:"content"`
 		} `json:"part"`
 	}
 	rawBytes := unsafe.Slice(unsafe.StringData(data), len(data))
 	_ = json.Unmarshal(rawBytes, &env)
-	rawChunk := env.Delta
-	if rawChunk == "" {
-		rawChunk = env.Part.Content
+	partKind := strings.TrimSpace(env.Part.PartKind)
+	if partKind == "" {
+		partKind = "text"
 	}
 	return ConversationStreamEvent{
 		Event:       eventName,
 		Data:        data,
 		Status:      strings.TrimSpace(env.Status),
-		PartKind:    "text",
+		PartKind:    partKind,
 		TextDelta:   strings.TrimSpace(env.Delta),
 		TextContent: strings.TrimSpace(env.Part.Content),
-	}, rawChunk
+	}, env.Delta, env.Part.Content, strings.TrimSpace(env.Part.PartKind)
 }
 
 func parseFastTextDeltaEvent(eventName, data string) ConversationStreamEvent {
-	ev, _ := parseFastTextDeltaRaw(eventName, data)
+	ev, _, _, _ := parseFastTextDeltaRaw(eventName, data)
 	return ev
 }
 

@@ -97,8 +97,10 @@ func TestChatCompletionsTextOnlyFallback(t *testing.T) {
 		case r.URL.Path == "/__api/messages/job-text-only/stream":
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = fmt.Fprint(w, "event: conversation_id\ndata: {\"id\":\"conv-chat-1\"}\n\n")
+			_, _ = fmt.Fprint(w, "event: part\ndata: {\"status\":\"end\",\"delta\":\"\",\"part\":{\"part_kind\":\"text\",\"content\":\"<ui-hidden>Conversation started</ui-hidden>Help me brainstorm a tempo first\"}}\n\n")
 			_, _ = fmt.Fprint(w, "event: part\ndata: {\"status\":\"delta\",\"delta\":\"Sure! \",\"part\":{\"part_kind\":\"text\"}}\n\n")
 			_, _ = fmt.Fprint(w, "event: part\ndata: {\"status\":\"delta\",\"delta\":\"How about a 90 BPM acoustic folk ballad?\",\"part\":{\"part_kind\":\"text\"}}\n\n")
+			_, _ = fmt.Fprint(w, "event: part\ndata: {\"status\":\"end\",\"delta\":\"\",\"part\":{\"part_kind\":\"text\",\"content\":\"Sure! How about a 90 BPM acoustic folk ballad?\"}}\n\n")
 			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 		default:
 			http.Error(w, `{"detail":"not found"}`, http.StatusNotFound)
@@ -109,7 +111,7 @@ func TestChatCompletionsTextOnlyFallback(t *testing.T) {
 	_, db, handler := newStudioTestServer(t, upstream.URL)
 	seedStudioTestAccount(t, db)
 
-	// 1) Non-streaming chat completion returns 200 OK with Producer's text reply
+	// 1) Non-streaming chat completion returns 200 OK with clean Producer text reply (no user echo, no duplication)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"lyria-4-fast","messages":[{"role":"user","content":"Help me brainstorm a tempo first"}]}`))
 	req.Header.Set("Authorization", "Bearer studio-key")
 	rec := httptest.NewRecorder()
@@ -117,8 +119,18 @@ func TestChatCompletionsTextOnlyFallback(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("non-streaming text fallback expected 200, got %d body=%s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "90 BPM acoustic folk ballad") {
-		t.Fatalf("expected assistant text reply in body, got %s", rec.Body.String())
+	var chatResp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &chatResp); err != nil || len(chatResp.Choices) == 0 {
+		t.Fatalf("failed to decode chat response: err=%v body=%s", err, rec.Body.String())
+	}
+	if got := chatResp.Choices[0].Message.Content; got != "Sure! How about a 90 BPM acoustic folk ballad?" {
+		t.Fatalf("expected clean deduplicated assistant reply, got %q", got)
 	}
 
 	// 2) Streaming chat completion also returns 200 SSE with content delta & [DONE]
