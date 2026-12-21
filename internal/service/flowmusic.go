@@ -910,10 +910,31 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 	}
 	recordFinalPartText := func(content string) {
 		trimmed := strings.TrimSpace(content)
-		if trimmed == "" || strings.Contains(trimmed, "<ui-hidden>") || finalPartsLen >= maxTextReplyBytes {
+		if trimmed == "" || strings.Contains(trimmed, "<ui-hidden>") {
 			return
 		}
-		if len(finalParts) > 0 && finalParts[len(finalParts)-1] == trimmed {
+		if len(finalParts) > 0 {
+			prev := finalParts[len(finalParts)-1]
+			if prev == trimmed {
+				return
+			}
+			// Upstream emits progressive part.content snapshots for the same text part;
+			// replace the previous snapshot in-place when the newer one extends it.
+			if strings.HasPrefix(trimmed, prev) {
+				baseLen := finalPartsLen - len(prev)
+				remaining := maxTextReplyBytes - baseLen
+				if remaining <= 0 {
+					return
+				}
+				if len(trimmed) > remaining {
+					trimmed = trimmed[:remaining]
+				}
+				finalParts[len(finalParts)-1] = trimmed
+				finalPartsLen = baseLen + len(trimmed)
+				return
+			}
+		}
+		if finalPartsLen >= maxTextReplyBytes {
 			return
 		}
 		remaining := maxTextReplyBytes - finalPartsLen
