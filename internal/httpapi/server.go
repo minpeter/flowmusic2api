@@ -175,6 +175,12 @@ func (s *Server) Handler() http.Handler {
 		pr.Post("/v1/audio/speech", s.handleAudioGenerations)
 		pr.Post("/v1/music/results", s.handleMusicResults)
 
+		// Direct Google Vertex AI / Gemini Lyria :predict compatibility
+		pr.Post("/v1beta/models/{modelAction}", s.handleVertexPredict)
+		pr.Post("/v1/models/{modelAction}", s.handleVertexPredict)
+		pr.Post("/v1/projects/{project}/locations/{location}/publishers/{publisher}/models/{modelAction}", s.handleVertexPredict)
+		pr.Post("/v1beta1/projects/{project}/locations/{location}/publishers/{publisher}/models/{modelAction}", s.handleVertexPredict)
+
 		// Studio capabilities: Direct Tool-Call / Song Plan / Mono / Edit / DSP / Recipes / Tools / Upload / Stems / Library / Playlists / Projects / Discover / Conversations / Lyrics / Search / Cover / Veo Video / Settings / RealTime WS
 		pr.Post("/v1/music/generate", s.handleStudioGenerate)
 		pr.Post("/v1/music/song-plan", s.handleStudioWriteSongPlan)

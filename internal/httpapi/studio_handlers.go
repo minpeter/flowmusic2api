@@ -53,6 +53,33 @@ func writeStudioError(w http.ResponseWriter, err error) {
 	writeOpenAIError(w, http.StatusBadGateway, err)
 }
 
+func writeDryRunEstimate(w http.ResponseWriter, model, mode, protocol, editMode string, maxCredits *int) {
+	est := svc.EstimateMusicCredits(model, editMode)
+	within := svc.CheckCreditBudget(est, maxCredits) == nil
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		mode = "auto"
+	}
+	protocol = strings.TrimSpace(protocol)
+	if protocol == "" {
+		protocol = "classic"
+	}
+	status := http.StatusOK
+	if !within {
+		status = http.StatusPaymentRequired
+	}
+	writeJSON(w, status, svc.DryRunEstimate{
+		DryRun:           true,
+		Model:            model,
+		Mode:             mode,
+		Protocol:         protocol,
+		EditMode:         strings.TrimSpace(editMode),
+		EstimatedCredits: est,
+		MaxCredits:       maxCredits,
+		WithinBudget:     within,
+	})
+}
+
 func (s *Server) handleStudioGenerate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		svc.StudioGenerateRequest
@@ -73,29 +100,7 @@ func (s *Server) handleStudioGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.DryRun {
-		est := svc.EstimateMusicCredits(req.Model, "")
-		within := svc.CheckCreditBudget(est, req.MaxCredits) == nil
-		mode := strings.TrimSpace(req.Mode)
-		if mode == "" {
-			mode = "auto"
-		}
-		proto := strings.TrimSpace(req.Protocol)
-		if proto == "" {
-			proto = "classic"
-		}
-		status := http.StatusOK
-		if !within {
-			status = http.StatusPaymentRequired
-		}
-		writeJSON(w, status, svc.DryRunEstimate{
-			DryRun:           true,
-			Model:            req.Model,
-			Mode:             mode,
-			Protocol:         proto,
-			EstimatedCredits: est,
-			MaxCredits:       req.MaxCredits,
-			WithinBudget:     within,
-		})
+		writeDryRunEstimate(w, req.Model, req.Mode, req.Protocol, "", req.MaxCredits)
 		return
 	}
 	if req.Stream {

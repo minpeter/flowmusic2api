@@ -107,6 +107,8 @@ type StudioEditRequest struct {
 	ConversationID   string       `json:"conversation_id,omitempty"`
 	Title            string       `json:"title,omitempty"`
 	Lyrics           string       `json:"lyrics,omitempty"`
+	BPM              int          `json:"bpm,omitempty"`
+	Instrumental     bool         `json:"instrumental,omitempty"`
 	RegionEdits      []RegionEdit `json:"region_edits,omitempty"`
 	StartS           *float64     `json:"start_s,omitempty"`
 	EndS             *float64     `json:"end_s,omitempty"`
@@ -583,6 +585,8 @@ func (s *StudioService) EditMusic(ctx context.Context, req StudioEditRequest, on
 		ConversationID:   req.ConversationID,
 		Title:            req.Title,
 		Lyrics:           req.Lyrics,
+		BPM:              req.BPM,
+		Instrumental:     req.Instrumental,
 		ReferenceClipIDs: refClipIDs,
 		Seed:             req.Seed,
 		Instruction:      req.Instruction,
@@ -590,13 +594,17 @@ func (s *StudioService) EditMusic(ctx context.Context, req StudioEditRequest, on
 	}
 	switch editMode {
 	case "replace", "inpaint":
-		if len(req.RegionEdits) == 0 {
-			return GenerationOutput{}, fmt.Errorf("%w: region_edits [{start_s, end_s}] is required for replace/inpaint edit", ErrInvalidInput)
+		regionEdits := req.RegionEdits
+		if len(regionEdits) == 0 && req.StartS != nil && req.EndS != nil {
+			regionEdits = []RegionEdit{{StartS: *req.StartS, EndS: *req.EndS}}
 		}
-		if err := validateRegionEdits(req.RegionEdits); err != nil {
+		if len(regionEdits) == 0 {
+			return GenerationOutput{}, fmt.Errorf("%w: region_edits [{start_s, end_s}] or start_s/end_s is required for replace/inpaint edit", ErrInvalidInput)
+		}
+		if err := validateRegionEdits(regionEdits); err != nil {
 			return GenerationOutput{}, err
 		}
-		genReq.RegionEdits = req.RegionEdits
+		genReq.RegionEdits = regionEdits
 		strength := 1.0
 		if req.PromptStrength != nil {
 			strength = *req.PromptStrength

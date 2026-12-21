@@ -815,6 +815,7 @@ func (s *Server) handleAudioGenerations(w http.ResponseWriter, r *http.Request) 
 		RegionEdits      []svc.RegionEdit `json:"region_edits,omitempty"`
 		Instruction      string           `json:"instruction,omitempty"`
 		MaxCredits       *int             `json:"max_credits,omitempty"`
+		DryRun           bool             `json:"dry_run,omitempty"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, err)
@@ -828,6 +829,14 @@ func (s *Server) handleAudioGenerations(w http.ResponseWriter, r *http.Request) 
 	model, err := normalizeGenerationModel(req.Model)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.DryRun {
+		mode := strings.TrimSpace(req.Mode)
+		if mode == "" && isLyria4DirectModel(model) {
+			mode = "direct"
+		}
+		writeDryRunEstimate(w, model, mode, req.Protocol, "", req.MaxCredits)
 		return
 	}
 	hasStudio := strings.TrimSpace(req.Mode) != "" ||
@@ -974,6 +983,24 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		out, err = s.generation.Generate(r.Context(), prompt, model)
 	}
 	if err != nil {
+		var textReply *svc.TextOnlyReplyError
+		if errors.As(err, &textReply) && strings.TrimSpace(textReply.Text) != "" {
+			resp := map[string]any{
+				"id":      responseID,
+				"object":  "chat.completion",
+				"created": created,
+				"model":   model,
+				"choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": textReply.Text}, "finish_reason": "stop"}},
+				"usage":   map[string]any{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+				"data":    []map[string]any{},
+				"clips":   []map[string]any{},
+			}
+			if textReply.ConversationID != "" {
+				resp["conversation_id"] = textReply.ConversationID
+			}
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
 		writeOpenAIError(w, http.StatusBadGateway, err)
 		return
 	}
@@ -1020,6 +1047,12 @@ func (s *Server) streamChatCompletionStudio(ctx context.Context, w http.Response
 	})
 	stopKeepalive()
 	if err != nil {
+		var textReply *svc.TextOnlyReplyError
+		if errors.As(err, &textReply) && strings.TrimSpace(textReply.Text) != "" {
+			stream.writeChunk(responseID, created, model, map[string]any{"content": textReply.Text}, "stop")
+			stream.done()
+			return
+		}
 		stream.writeError(err)
 		stream.done()
 		return
@@ -1049,6 +1082,12 @@ func (s *Server) streamChatCompletionGeneration(ctx context.Context, w http.Resp
 	})
 	stopKeepalive()
 	if err != nil {
+		var textReply *svc.TextOnlyReplyError
+		if errors.As(err, &textReply) && strings.TrimSpace(textReply.Text) != "" {
+			stream.writeChunk(responseID, created, model, map[string]any{"content": textReply.Text}, "stop")
+			stream.done()
+			return
+		}
 		stream.writeError(err)
 		stream.done()
 		return

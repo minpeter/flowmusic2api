@@ -81,7 +81,7 @@ var generationModels = []GenerationModel{
 		FlowMusicMode:      "standard",
 		SelectedModel:      "Lyria 4",
 		GhostwriterVersion: "standard",
-		Aliases:            []string{"lyria4", "lyria-4.0", "lyria-4-standard"},
+		Aliases:            []string{"lyria4", "lyria-4.0", "lyria-4-standard", "lyria-002", "lyria-2", "lyria-base"},
 		IsDefault:          true,
 		MaxDurationSeconds: 307.2,
 		MaxUploadBytes:     62914560,

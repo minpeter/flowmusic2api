@@ -279,7 +279,10 @@ func (s *GenerationService) GenerateWithProgress(ctx context.Context, prompt, mo
 					}
 				}
 				if len(output.ClipIDs) == 0 {
-					err := noAudioToolCallError(stream)
+					convIDMu.Lock()
+					cid := activeConversationID
+					convIDMu.Unlock()
+					err := noAudioToolCallError(stream, firstNonEmpty(cid, output.ConversationID), firstNonEmpty(stream.JobID, output.JobID))
 					emit("upstream_no_tool", err.Error(), 55)
 					s.failLog(ctx, logID, account.ID, reqPayload, start, err)
 					return output, err
@@ -411,7 +414,7 @@ func (s *GenerationService) LookupResult(ctx context.Context, lookup GenerationR
 		}
 		if len(output.ClipIDs) == 0 {
 			if len(pollIDs) == 0 {
-				return output, noAudioToolCallError(ConversationResult{JobID: lookup.JobID, RawEvents: output.RawEvents})
+				return output, noAudioToolCallError(ConversationResult{JobID: lookup.JobID, RawEvents: output.RawEvents}, output.ConversationID, lookup.JobID)
 			}
 			emit("polling", "开始后查 FlowMusic 生成结果...", 30)
 			clipIDs, err := s.client.PollClipsWithProgress(ctx, *account, pollIDs, time.Now().Add(runtime.PollTimeout), func(status ClipPollStatus) {
@@ -643,13 +646,36 @@ func uniqueStrings(values []string) []string {
 	return out
 }
 
-func noAudioToolCallError(stream ConversationResult) error {
+// TextOnlyReplyError is returned when the upstream Producer replies with text
+// instead of invoking a music-generation tool. Audio-only endpoints still treat
+// this as a generation failure, while chat endpoints can surface Text directly.
+type TextOnlyReplyError struct {
+	Text           string
+	ConversationID string
+	JobID          string
+}
+
+func (e *TextOnlyReplyError) Error() string {
+	return "音乐生成失败：上游未调用音乐生成工具，请检查提示词是否包含音乐相关描述"
+}
+
+func noAudioToolCallError(stream ConversationResult, conversationID, jobID string) error {
 	hasToolCall, text := streamAudioDiagnostics(stream)
+	replyText := strings.TrimSpace(stream.TextReply)
+	if replyText == "" && text != "" && text != "assistant_text_reply" {
+		replyText = text
+	}
 	switch {
-	case hasToolCall && text != "":
+	case hasToolCall && (text != "" || replyText != ""):
 		return fmt.Errorf("音乐生成失败：上游已调用生成工具但未返回任务 ID，请稍后重试")
 	case hasToolCall:
 		return fmt.Errorf("音乐生成失败：上游已调用生成工具但未返回任务 ID，请稍后重试")
+	case replyText != "":
+		return &TextOnlyReplyError{
+			Text:           replyText,
+			ConversationID: conversationID,
+			JobID:          jobID,
+		}
 	case text != "":
 		return fmt.Errorf("音乐生成失败：上游未调用音乐生成工具，请检查提示词是否包含音乐相关描述")
 	default:

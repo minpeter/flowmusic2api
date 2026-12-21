@@ -48,6 +48,7 @@ type ConversationResult struct {
 	ClipIDs      []string
 	OperationIDs []string
 	HasTextReply bool
+	TextReply    string
 }
 
 type ConversationStreamEvent struct {
@@ -893,6 +894,18 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 	}()
 	scanner.Buffer(buf, 8*1024*1024)
 	var currentEvent string
+	var textBuf strings.Builder
+	const maxTextReplyBytes = 32 * 1024
+	appendReplyText := func(chunk string) {
+		if chunk == "" || textBuf.Len() >= maxTextReplyBytes {
+			return
+		}
+		remaining := maxTextReplyBytes - textBuf.Len()
+		if len(chunk) > remaining {
+			chunk = chunk[:remaining]
+		}
+		_, _ = textBuf.WriteString(chunk)
+	}
 	for scanner.Scan() {
 		line := scanner.Text()
 		resetIdleTimer()
@@ -912,12 +925,15 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 		}
 		// Fast-path: streaming text delta frames dominate SSE traffic (100-400 per job)
 		// and carry no clip/operation IDs or tool returns. Skip generic map unmarshaling,
-		// deep tree walks, and RawEvents bloat (and skip parsing entirely when no caller
-		// subscribes to text delta progress events).
+		// deep tree walks, and RawEvents bloat while preserving the text reply cheaply.
 		if isFastTextDeltaFrame(currentEvent, data) {
 			result.HasTextReply = true
-			if emitTextDeltas && onEvent != nil {
-				onEvent(parseFastTextDeltaEvent(currentEvent, data))
+			if textBuf.Len() < maxTextReplyBytes || (emitTextDeltas && onEvent != nil) {
+				ev, rawDelta := parseFastTextDeltaRaw(currentEvent, data)
+				appendReplyText(rawDelta)
+				if emitTextDeltas && onEvent != nil {
+					onEvent(ev)
+				}
 			}
 			continue
 		}
@@ -929,6 +945,13 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 			collectIDsFromValue(parsed, &result)
 			if payloadMap, ok := parsed.(map[string]any); ok {
 				event := parseConversationStreamEventFromMap(currentEvent, data, payloadMap)
+				if event.PartKind == "text" {
+					if event.TextDelta != "" {
+						appendReplyText(event.TextDelta)
+					} else if event.TextContent != "" && textBuf.Len() == 0 {
+						appendReplyText(event.TextContent)
+					}
+				}
 				for _, id := range event.OperationIDs {
 					result.OperationIDs = appendUnique(result.OperationIDs, id)
 				}
@@ -955,6 +978,7 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 			break
 		}
 	}
+	result.TextReply = strings.TrimSpace(textBuf.String())
 	if err := scanner.Err(); err != nil {
 		if idleTimedOut.Load() {
 			return result, fmt.Errorf("stream messages idle timeout after %s", idleTimeout)
@@ -979,20 +1003,33 @@ func isFastTextDeltaFrame(eventName, data string) bool {
 	return true
 }
 
-func parseFastTextDeltaEvent(eventName, data string) ConversationStreamEvent {
+func parseFastTextDeltaRaw(eventName, data string) (ConversationStreamEvent, string) {
 	var env struct {
 		Status string `json:"status"`
 		Delta  string `json:"delta"`
+		Part   struct {
+			Content string `json:"content"`
+		} `json:"part"`
 	}
 	rawBytes := unsafe.Slice(unsafe.StringData(data), len(data))
 	_ = json.Unmarshal(rawBytes, &env)
-	return ConversationStreamEvent{
-		Event:     eventName,
-		Data:      data,
-		Status:    strings.TrimSpace(env.Status),
-		PartKind:  "text",
-		TextDelta: strings.TrimSpace(env.Delta),
+	rawChunk := env.Delta
+	if rawChunk == "" {
+		rawChunk = env.Part.Content
 	}
+	return ConversationStreamEvent{
+		Event:       eventName,
+		Data:        data,
+		Status:      strings.TrimSpace(env.Status),
+		PartKind:    "text",
+		TextDelta:   strings.TrimSpace(env.Delta),
+		TextContent: strings.TrimSpace(env.Part.Content),
+	}, rawChunk
+}
+
+func parseFastTextDeltaEvent(eventName, data string) ConversationStreamEvent {
+	ev, _ := parseFastTextDeltaRaw(eventName, data)
+	return ev
 }
 
 func (c *FlowMusicClient) PollClips(ctx context.Context, account domain.Account, ids []string, deadline time.Time) ([]string, error) {
