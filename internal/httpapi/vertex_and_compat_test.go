@@ -98,8 +98,7 @@ func TestChatCompletionsTextOnlyFallback(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = fmt.Fprint(w, "event: conversation_id\ndata: {\"id\":\"conv-chat-1\"}\n\n")
 			_, _ = fmt.Fprint(w, "event: part\ndata: {\"status\":\"end\",\"delta\":\"\",\"part\":{\"part_kind\":\"text\",\"content\":\"<ui-hidden>Conversation started</ui-hidden>Help me brainstorm a tempo first\"}}\n\n")
-			_, _ = fmt.Fprint(w, "event: part\ndata: {\"status\":\"delta\",\"delta\":\"Sure! \",\"part\":{\"part_kind\":\"text\"}}\n\n")
-			_, _ = fmt.Fprint(w, "event: part\ndata: {\"status\":\"delta\",\"delta\":\"How about a 90 BPM acoustic folk ballad?\",\"part\":{\"part_kind\":\"text\"}}\n\n")
+			_, _ = fmt.Fprint(w, "event: part\ndata: {\"status\":\"delta\",\"delta\":\"acoustic folk ballad?\",\"part\":{\"part_kind\":\"text\"}}\n\n")
 			_, _ = fmt.Fprint(w, "event: part\ndata: {\"status\":\"end\",\"delta\":\"\",\"part\":{\"part_kind\":\"text\",\"content\":\"Sure! How about a 90 BPM acoustic folk ballad?\"}}\n\n")
 			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 		default:

@@ -895,7 +895,8 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 	scanner.Buffer(buf, 8*1024*1024)
 	var currentEvent string
 	var textBuf strings.Builder
-	var fallbackPartText string
+	var finalParts []string
+	var finalPartsLen int
 	const maxTextReplyBytes = 32 * 1024
 	appendReplyText := func(chunk string) {
 		if chunk == "" || textBuf.Len() >= maxTextReplyBytes {
@@ -907,14 +908,20 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 		}
 		_, _ = textBuf.WriteString(chunk)
 	}
-	setFallbackReplyText := func(content string) {
-		if content == "" || strings.Contains(content, "<ui-hidden>") {
+	recordFinalPartText := func(content string) {
+		trimmed := strings.TrimSpace(content)
+		if trimmed == "" || strings.Contains(trimmed, "<ui-hidden>") || finalPartsLen >= maxTextReplyBytes {
 			return
 		}
-		if len(content) > maxTextReplyBytes {
-			content = content[:maxTextReplyBytes]
+		if len(finalParts) > 0 && finalParts[len(finalParts)-1] == trimmed {
+			return
 		}
-		fallbackPartText = content
+		remaining := maxTextReplyBytes - finalPartsLen
+		if len(trimmed) > remaining {
+			trimmed = trimmed[:remaining]
+		}
+		finalParts = append(finalParts, trimmed)
+		finalPartsLen += len(trimmed)
 	}
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -945,7 +952,7 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 					appendReplyText(rawDelta)
 				} else if rawContent != "" && (partKind == "" || partKind == "text") {
 					result.HasTextReply = true
-					setFallbackReplyText(rawContent)
+					recordFinalPartText(rawContent)
 				}
 			}
 			if emitTextDeltas && onEvent != nil && !isUserEcho {
@@ -966,7 +973,7 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 						result.HasTextReply = true
 						appendReplyText(rawDelta)
 					} else if event.TextContent != "" {
-						setFallbackReplyText(event.TextContent)
+						recordFinalPartText(event.TextContent)
 					}
 				}
 				for _, id := range event.OperationIDs {
@@ -995,9 +1002,11 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 			break
 		}
 	}
-	if reply := strings.TrimSpace(textBuf.String()); reply != "" {
-		result.TextReply = reply
-	} else if reply := strings.TrimSpace(fallbackPartText); reply != "" {
+	// Prefer finalized assistant part.content (authoritative full message even when
+	// SSE connects slightly after generation begins) over raw streaming deltas.
+	if len(finalParts) > 0 {
+		result.TextReply = strings.TrimSpace(strings.Join(finalParts, "\n\n"))
+	} else if reply := strings.TrimSpace(textBuf.String()); reply != "" {
 		result.TextReply = reply
 	}
 	if err := scanner.Err(); err != nil {
