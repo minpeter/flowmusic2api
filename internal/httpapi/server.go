@@ -90,9 +90,20 @@ func (s *Server) Handler() http.Handler {
 	r.Get("/i18n.js", s.servePage("i18n.js"))
 	r.Get("/favicon.ico", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	r.Get("/health", s.handleHealth)
+	r.Head("/health", s.handleHealth)
 	r.Get("/healthz", s.handleHealth)
+	r.Head("/healthz", s.handleHealth)
 	r.Get("/healthz-v2", s.handleHealth)
+	r.Head("/healthz-v2", s.handleHealth)
+	r.Get("/llms.txt", s.handleLlmsTxt)
+	r.Head("/llms.txt", s.handleLlmsTxt)
+	r.Get("/.well-known/agent.json", s.handleAgentJSON)
+	r.Head("/.well-known/agent.json", s.handleAgentJSON)
+	r.Get("/mcp", s.handleMCPMethodNotAllowed)
+	r.Head("/mcp", s.handleMCPMethodNotAllowed)
+	r.Delete("/mcp", s.handleMCPMethodNotAllowed)
 	r.Get("/v1/models", s.handleListModels)
+	r.Head("/v1/models", s.handleListModels)
 	r.Get("/tmp/*", s.handleServeTmpFile)
 	r.Head("/tmp/*", s.handleServeTmpFile)
 
@@ -165,6 +176,7 @@ func (s *Server) Handler() http.Handler {
 
 	r.Group(func(pr chi.Router) {
 		pr.Use(s.apiKeyAuthMiddleware)
+		pr.Post("/mcp", s.handleMCP)
 		pr.Get("/v1/models/aliases", s.handleListModelAliases)
 		pr.Get("/v1/models/upstream", s.handleStudioUpstreamModels)
 		pr.Get("/v1/models/{modelID}", s.handleGetModel)

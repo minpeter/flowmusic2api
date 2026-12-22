@@ -15,6 +15,8 @@ const DefaultGoogleOAuthClientID = "1032626174130-533micbc9tgsei76mqhtguq07lpoe4
 
 type Config struct {
 	AppName                 string
+	PublicBaseURL           string
+	RecommendedGatewayURL   string
 	HTTPHost                string
 	HTTPPort                int
 	RootDir                 string
@@ -110,6 +112,8 @@ func Load() Config {
 	}
 	return Config{
 		AppName:                 "FlowMusic2API",
+		PublicBaseURL:           strings.TrimRight(getenv("FLOWMUSIC_PUBLIC_BASE_URL", "https://flowmusic.minpeter.internal"), "/"),
+		RecommendedGatewayURL:   strings.TrimRight(getenv("FLOWMUSIC_RECOMMENDED_GATEWAY_URL", "https://leaseline.minpeter.internal"), "/"),
 		HTTPHost:                getenv("FLOWMUSIC_HTTP_HOST", "0.0.0.0"),
 		HTTPPort:                getenvInt("FLOWMUSIC_HTTP_PORT", 8000),
 		RootDir:                 root,
