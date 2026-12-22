@@ -20,10 +20,11 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-var validClipIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+var validClipIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 func validateClipID(clipID string) error {
-	if !validClipIDPattern.MatchString(strings.TrimSpace(clipID)) {
+	trimmed := strings.TrimSpace(clipID)
+	if !validClipIDPattern.MatchString(trimmed) || strings.Contains(trimmed, "..") {
 		return fmt.Errorf("invalid clip_id format")
 	}
 	return nil
