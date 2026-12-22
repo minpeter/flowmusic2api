@@ -367,7 +367,7 @@ func TestMCPValidationSanitizationResourcesAndPrompts(t *testing.T) {
 		"params": map[string]any{
 			"name": "list_models",
 			"arguments": map[string]any{
-				"direct_onl":          true,
+				"include_aliase":      true,
 				"\x1b[31mevil\x1b[0m": 1,
 			},
 		},
@@ -382,7 +382,7 @@ func TestMCPValidationSanitizationResourcesAndPrompts(t *testing.T) {
 	if strings.Contains(errText, "\x1b") {
 		t.Fatalf("error text failed to strip ANSI escape: %q", errText)
 	}
-	if !strings.Contains(errText, `"direct_onl":"direct_only"`) {
+	if !strings.Contains(errText, `"include_aliase":"include_aliases"`) {
 		t.Fatalf("expected did_you_mean suggestion in error text: %s", errText)
 	}
 
@@ -393,13 +393,13 @@ func TestMCPValidationSanitizationResourcesAndPrompts(t *testing.T) {
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name":      "generate_music",
-			"arguments": map[string]any{"prompt": "ambient", "bpm": nil},
+			"arguments": map[string]any{"prompt": "ambient", "max_credits": nil},
 		},
 	})
 	var nullBody map[string]any
 	_ = json.Unmarshal(nullRec.Body.Bytes(), &nullBody)
 	if nullBody["result"].(map[string]any)["isError"] != true {
-		t.Fatalf("expected isError=true for null bpm, got %#v", nullBody)
+		t.Fatalf("expected isError=true for null max_credits, got %#v", nullBody)
 	}
 
 	// generate_music dry_run within budget and exceeding budget

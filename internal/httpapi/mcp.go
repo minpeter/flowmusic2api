@@ -29,8 +29,13 @@ const (
 	mcpLegacyNoStructuredVer    = "2025-03-26"
 	mcpDiscoverTTLMs            = 300000
 	mcpToolsListTTLMs           = 300000
-	mcpMaxEchoLen               = 48
+	mcpMaxEchoLen               = 40
 	mcpMaxClosestLen            = 128
+	mcpMaxBatchSize             = 32
+	mcpMaxPromptRunes           = 4000
+	mcpMaxLyricsRunes           = 8000
+	mcpMaxReferenceClipIDs      = 8
+	mcpMaxTextContentRunes      = 4000
 )
 
 var (
@@ -65,10 +70,16 @@ var (
 		"resources": map[string]any{"listChanged": false, "subscribe": false},
 		"tools":     map[string]any{"listChanged": false},
 	}
-	mcpReadOnlyAnnotations = map[string]any{
+	mcpReadOnlyLocalAnnotations = map[string]any{
 		"destructiveHint": false,
 		"idempotentHint":  true,
 		"openWorldHint":   false,
+		"readOnlyHint":    true,
+	}
+	mcpReadOnlyExternalAnnotations = map[string]any{
+		"destructiveHint": false,
+		"idempotentHint":  true,
+		"openWorldHint":   true,
 		"readOnlyHint":    true,
 	}
 	mcpCreativeAnnotations = map[string]any{
@@ -85,11 +96,6 @@ var (
 		"lyria-fast",
 		"lyria-direct",
 	}
-	mcpLyria4ModelIDs = []string{
-		"lyria-4",
-		"lyria-4-fast",
-		"lyria-4-direct",
-	}
 	mcpEditModes = []string{
 		"extend",
 		"replace",
@@ -99,11 +105,6 @@ var (
 		"modify",
 		"trim",
 		"tempo",
-	}
-	mcpGenerationModes = []string{
-		"auto",
-		"chat",
-		"direct",
 	}
 )
 
@@ -125,17 +126,29 @@ var (
 		"required": []string{"clip_id", "title", "audio_url"},
 	}
 
-	mcpToolsOnce    sync.Once
-	mcpToolsCached  []map[string]any
-	mcpToolNamesArr []string
+	mcpToolsOnce     sync.Once
+	mcpToolsCached   []map[string]any
+	mcpToolNamesArr  []string
+	mcpToolHasReqMap map[string]bool
 )
 
 func mcpToolsList() []map[string]any {
 	mcpToolsOnce.Do(func() {
-		mcpToolsCached = buildMCPToolDefinitions()
+		tools := buildMCPToolDefinitions()
+		sort.Slice(tools, func(i, j int) bool {
+			return fmt.Sprint(tools[i]["name"]) < fmt.Sprint(tools[j]["name"])
+		})
+		mcpToolsCached = tools
 		mcpToolNamesArr = make([]string, 0, len(mcpToolsCached))
+		mcpToolHasReqMap = make(map[string]bool, len(mcpToolsCached))
 		for _, t := range mcpToolsCached {
-			mcpToolNamesArr = append(mcpToolNamesArr, fmt.Sprint(t["name"]))
+			name := fmt.Sprint(t["name"])
+			mcpToolNamesArr = append(mcpToolNamesArr, name)
+			if schema, ok := t["inputSchema"].(map[string]any); ok {
+				if req, ok := schema["required"].([]string); ok && len(req) > 0 {
+					mcpToolHasReqMap[name] = true
+				}
+			}
 		}
 	})
 	return mcpToolsCached
@@ -146,30 +159,184 @@ func mcpToolNames() []string {
 	return mcpToolNamesArr
 }
 
+func mcpToolHasRequiredFields(name string) bool {
+	mcpToolsList()
+	return mcpToolHasReqMap[name]
+}
+
 func buildMCPToolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
-			"name":  "list_models",
-			"title": "List FlowMusic Lyria Models",
-			"description": "List canonical FlowMusic2API Lyria 4 and Lyria 3.5 model profiles with max duration, sample rate, output formats, and capabilities. " +
-				"Use before generating music when choosing between standard Producer chat, fast mode, or direct tool-call models. " +
-				"Do not use for live health or account credit pool status (use get_capabilities) or to inspect existing tracks (use list_clips). " +
-				"Returns model IDs, upstream model names, duration limits, and optional alias entries. " +
-				"Pure local catalog lookup with no upstream network calls.",
-			"annotations": mcpReadOnlyAnnotations,
+			"name":  "edit_music",
+			"title": "Edit Existing Music Clip",
+			"description": "Edit an existing FlowMusic clip by reference_clip_id using extend, replace (inpaint), cover, stem, translate, modify, trim, or tempo modes. " +
+				"Use to iterate on an already generated clip without starting from scratch, or dry_run to check credit cost. " +
+				"Do not use to create a brand-new song without a reference clip (use generate_music) or to extract isolated stem files (use split_stems). " +
+				"Returns resulting clip_ids, titles, audio/WAV URLs, durations, and conversation_id (or a dry_run credit estimate). " +
+				"Trim and tempo edits cost 0 credits; generative Lyria 4 edits spend credits unless dry_run is true.",
+			"annotations": mcpCreativeAnnotations,
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"direct_only": map[string]any{
+					"dry_run": map[string]any{
 						"type":        "boolean",
 						"default":     false,
-						"description": "Optional boolean. Set true to return only direct tool-call models that skip Producer prompt rewriting; omit or set false for all models.",
+						"description": "Optional boolean. Set true to estimate credits and verify max_credits without calling upstream.",
 					},
-					"include_aliases": map[string]any{
+					"edit_mode": map[string]any{
+						"type":        "string",
+						"enum":        mcpEditModes,
+						"description": "Required edit operation: extend, replace, cover, stem, translate, modify, trim, or tempo.",
+					},
+					"end_s": map[string]any{
+						"type":        "number",
+						"minimum":     0,
+						"maximum":     3600,
+						"description": "Optional region end time in seconds (0 to 3600, must be > start_s). Required with start_s for replace or trim; optional target end for extend.",
+					},
+					"lyrics": map[string]any{
+						"type":        "string",
+						"description": "Optional updated lyrics (up to 8000 chars) for replace, cover, translate, or extend edits.",
+					},
+					"max_credits": map[string]any{
+						"type":        "integer",
+						"minimum":     0,
+						"maximum":     1000000,
+						"description": "Optional fail-closed credit ceiling; refuses execution if estimated cost exceeds this integer.",
+					},
+					"prompt": map[string]any{
+						"type":        "string",
+						"description": "Optional musical instruction (up to 4000 chars) for the edit, style transfer, or translation; include BPM or traits to avoid if needed.",
+					},
+					"reference_clip_id": map[string]any{
+						"type":        "string",
+						"description": "Required existing FlowMusic clip ID to edit (from generate_music or list_clips).",
+					},
+					"semitones": map[string]any{
+						"type":        "number",
+						"minimum":     -24,
+						"maximum":     24,
+						"description": "Optional pitch shift in semitones (-24 to 24) when edit_mode is tempo.",
+					},
+					"speed": map[string]any{
+						"type":        "number",
+						"minimum":     0.25,
+						"maximum":     4.0,
+						"description": "Optional playback speed multiplier (0.25 to 4.0) when edit_mode is tempo.",
+					},
+					"start_s": map[string]any{
+						"type":        "number",
+						"minimum":     0,
+						"maximum":     3600,
+						"description": "Optional region start time in seconds (0 to 3600). Required with end_s for replace or trim; optional extend-from timestamp for extend.",
+					},
+				},
+				"required": []string{"reference_clip_id", "edit_mode"},
+			},
+			"outputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"clips":             map[string]any{"type": "array", "items": mcpClipItemOutputSchema},
+					"conversation_id":   map[string]any{"type": []string{"string", "null"}},
+					"dry_run":           map[string]any{"type": "boolean"},
+					"edit_mode":         map[string]any{"type": "string"},
+					"estimated_credits": map[string]any{"type": []string{"integer", "null"}},
+					"job_id":            map[string]any{"type": []string{"string", "null"}},
+					"max_credits":       map[string]any{"type": []string{"integer", "null"}},
+					"model":             map[string]any{"type": "string"},
+					"within_budget":     map[string]any{"type": []string{"boolean", "null"}},
+				},
+				"required": []string{"dry_run", "model", "edit_mode"},
+			},
+		},
+		{
+			"name":  "generate_lyrics",
+			"title": "Generate or Edit Song Lyrics",
+			"description": "Draft original song lyrics from a creative prompt, or revise existing lyrics according to an edit instruction. " +
+				"Use when you only need lyric text before calling generate_music or write_song_plan. " +
+				"Do not use to create a Lyria 4 song_plan_id handle (use write_song_plan) or to synthesize audio (use generate_music). " +
+				"Returns the generated or edited lyrics text, optional title, and mode (generate or edit). " +
+				"Calls FlowMusic's upstream lyric assistant without rendering audio.",
+			"annotations": mcpCreativeAnnotations,
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"existing_lyrics": map[string]any{
+						"type":        "string",
+						"description": "Optional existing lyrics text (up to 8000 chars). When provided, revises these lyrics using prompt instead of drafting from scratch.",
+					},
+					"prompt": map[string]any{
+						"type":        "string",
+						"description": "Required lyric theme, mood, language, or revision instruction (up to 4000 chars).",
+					},
+				},
+				"required": []string{"prompt"},
+			},
+			"outputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"lyrics": map[string]any{"type": []string{"string", "null"}},
+					"mode":   map[string]any{"type": "string", "enum": []string{"generate", "edit"}},
+					"title":  map[string]any{"type": []string{"string", "null"}},
+				},
+				"required": []string{"mode", "lyrics"},
+			},
+		},
+		{
+			"name":  "generate_music",
+			"title": "Generate Music with Lyria",
+			"description": "Generate new music clips via Lyria 4 or Lyria 3.5 from a prompt, lyrics, reference clips, or a song_plan_id, or run a zero-cost credit dry_run. " +
+				"Use to synthesize brand-new tracks or check credit budgets before spending. " +
+				"Do not use to modify, extend, or replace sections of an existing clip (use edit_music), to separate stems (use split_stems), or to draft a plan without audio (use write_song_plan). " +
+				"Returns generated clip_ids, titles, audio/WAV/cover URLs, durations, lyrics, and conversation_id (or a dry_run credit estimate). " +
+				"Spends account credits unless dry_run is true and may take 30 to 180 seconds; send Accept: text/event-stream with progressToken for live progress.",
+			"annotations": mcpCreativeAnnotations,
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"dry_run": map[string]any{
 						"type":        "boolean",
 						"default":     false,
-						"description": "Optional boolean. Set true to include compatibility and deprecated aliases alongside canonical model IDs; defaults to false.",
+						"description": "Optional boolean. Set true to return estimated credit cost and budget check without spending credits or calling upstream.",
+					},
+					"instrumental": map[string]any{
+						"type":        "boolean",
+						"default":     false,
+						"description": "Optional boolean. Set true to generate instrumental music with no vocals.",
+					},
+					"lyrics": map[string]any{
+						"type":        "string",
+						"description": "Optional song lyrics (up to 8000 chars) with section markers such as [Verse 1] and [Chorus].",
+					},
+					"max_credits": map[string]any{
+						"type":        "integer",
+						"minimum":     0,
+						"maximum":     1000000,
+						"description": "Optional fail-closed credit ceiling; refuses execution if estimated cost exceeds this integer.",
+					},
+					"model": map[string]any{
+						"type":        "string",
+						"enum":        mcpCanonicalModelIDs,
+						"default":     "lyria-4",
+						"description": "Optional canonical model ID: lyria-4 (default), lyria-4-fast, lyria-4-direct (direct tool-call), lyria, lyria-fast, or lyria-direct.",
+					},
+					"prompt": map[string]any{
+						"type":        "string",
+						"description": "Musical brief (up to 4000 chars): genre, mood, instruments, title, BPM, duration (5-307s Lyria 4; up to 240s Lyria 3.5), or traits to avoid. Required unless lyrics, song_plan_id, or reference_clip_ids is set.",
+					},
+					"reference_clip_ids": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Optional list of up to 8 existing clip IDs to condition generation on reference audio (Lyria 4).",
+					},
+					"song_plan_id": map[string]any{
+						"type":        "string",
+						"description": "Optional opaque song_plan_id handle returned by write_song_plan.",
 					},
 				},
 				"required": []string{},
@@ -178,34 +345,17 @@ func buildMCPToolDefinitions() []map[string]any {
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"count":         map[string]any{"type": "integer"},
-					"default_model": map[string]any{"type": "string"},
-					"models": map[string]any{
-						"type": "array",
-						"items": map[string]any{
-							"type":                 "object",
-							"additionalProperties": false,
-							"properties": map[string]any{
-								"aliases":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-								"capabilities":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-								"deprecated":           map[string]any{"type": "boolean"},
-								"description":          map[string]any{"type": "string"},
-								"direct":               map[string]any{"type": "boolean"},
-								"id":                   map[string]any{"type": "string"},
-								"is_alias":             map[string]any{"type": "boolean"},
-								"is_default":           map[string]any{"type": "boolean"},
-								"max_duration_seconds": map[string]any{"type": "number"},
-								"name":                 map[string]any{"type": "string"},
-								"output_formats":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-								"sample_rate_hz":       map[string]any{"type": "integer"},
-								"target":               map[string]any{"type": []string{"string", "null"}},
-								"upstream_model":       map[string]any{"type": "string"},
-							},
-							"required": []string{"id", "description", "upstream_model", "max_duration_seconds", "sample_rate_hz"},
-						},
-					},
+					"clips":             map[string]any{"type": "array", "items": mcpClipItemOutputSchema},
+					"conversation_id":   map[string]any{"type": []string{"string", "null"}},
+					"dry_run":           map[string]any{"type": "boolean"},
+					"estimated_credits": map[string]any{"type": []string{"integer", "null"}},
+					"job_id":            map[string]any{"type": []string{"string", "null"}},
+					"max_credits":       map[string]any{"type": []string{"integer", "null"}},
+					"mode":              map[string]any{"type": "string"},
+					"model":             map[string]any{"type": "string"},
+					"within_budget":     map[string]any{"type": []string{"boolean", "null"}},
 				},
-				"required": []string{"count", "default_model", "models"},
+				"required": []string{"dry_run", "model", "mode"},
 			},
 		},
 		{
@@ -216,7 +366,7 @@ func buildMCPToolDefinitions() []map[string]any {
 				"Do not use to enumerate detailed model specifications (use list_models) or to list generated audio clips (use list_clips). " +
 				"Returns status, account pool summary, active model count, and enabled feature flags. " +
 				"Read-only local database snapshot that never leaks tokens, cookies, or credentials.",
-			"annotations": mcpReadOnlyAnnotations,
+			"annotations": mcpReadOnlyLocalAnnotations,
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -262,174 +412,35 @@ func buildMCPToolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":  "write_song_plan",
-			"title": "Write Lyria 4 Song Plan",
-			"description": "Create a structured Lyria 4 song plan containing title, lyrics, sound prompt, and musical focus before rendering audio. " +
-				"Use when you want to inspect or approve lyrics and arrangement structure before spending credits on full audio synthesis. " +
-				"Do not use to render audio directly (use generate_music), to edit an existing clip (use edit_music), or to draft standalone lyrics without a plan handle (use generate_lyrics). " +
-				"Returns an opaque song_plan_id handle, conversation_id, title, lyrics, and sound_prompt for chaining into generate_music. " +
-				"Valid only for Lyria 4 models and requires an active FlowMusic account.",
-			"annotations": mcpCreativeAnnotations,
+			"name":  "list_clips",
+			"title": "List or Inspect FlowMusic Clips",
+			"description": "List generated clips from the active FlowMusic library or fetch detailed metadata, lyrics, and audio URLs for one specific clip_id. " +
+				"Use to discover reference_clip_id values before calling edit_music or split_stems, or to retrieve audio URLs for a known clip. " +
+				"Do not use to check service health or account credits (use get_capabilities) or to list Lyria model options (use list_models). " +
+				"Returns a count and normalized clip records containing clip_id, title, audio_url, wav_url, image_url, duration_seconds, and lyrics. " +
+				"Read-only upstream library query that does not consume a generation concurrency slot.",
+			"annotations": mcpReadOnlyExternalAnnotations,
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"bpm": map[string]any{
+					"clip_id": map[string]any{
+						"type":        "string",
+						"description": "Optional exact FlowMusic clip ID to inspect a single clip. Omit to list library clips.",
+					},
+					"limit": map[string]any{
 						"type":        "integer",
-						"minimum":     30,
-						"maximum":     240,
-						"description": "Optional target tempo in beats per minute (30 to 240), for example 120.",
+						"minimum":     1,
+						"maximum":     50,
+						"default":     20,
+						"description": "Optional maximum number of clips to return (1 to 50, default 20).",
 					},
-					"conversation_id": map[string]any{
-						"type":        "string",
-						"description": "Optional existing FlowMusic conversation ID to continue context across turns.",
-					},
-					"duration_seconds": map[string]any{
-						"type":        "integer",
-						"minimum":     5,
-						"maximum":     307,
-						"description": "Optional target track duration in seconds (5 to 307 for Lyria 4).",
-					},
-					"instrumental": map[string]any{
-						"type":        "boolean",
-						"default":     false,
-						"description": "Optional boolean. Set true to request an instrumental arrangement without vocals.",
-					},
-					"lyrics": map[string]any{
-						"type":        "string",
-						"description": "Optional custom lyrics to incorporate into the song plan.",
-					},
-					"model": map[string]any{
-						"type":        "string",
-						"enum":        mcpLyria4ModelIDs,
-						"default":     "lyria-4",
-						"description": "Optional Lyria 4 model profile: lyria-4 (default), lyria-4-fast, or lyria-4-direct.",
-					},
-					"negative_prompt": map[string]any{
-						"type":        "string",
-						"description": "Optional instruments, styles, or audio traits to avoid.",
-					},
-					"prompt": map[string]any{
-						"type":        "string",
-						"description": "Required musical brief describing genre, mood, instrumentation, vocals, and structure.",
-					},
-					"reference_clip_ids": map[string]any{
-						"type":        "array",
-						"items":       map[string]any{"type": "string"},
-						"description": "Optional list of existing FlowMusic clip IDs to use as stylistic audio references.",
-					},
-					"title": map[string]any{
-						"type":        "string",
-						"description": "Optional preferred song title.",
-					},
-				},
-				"required": []string{"prompt"},
-			},
-			"outputSchema": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties": map[string]any{
-					"conversation_id": map[string]any{"type": []string{"string", "null"}},
-					"focus":           map[string]any{"type": []string{"string", "null"}},
-					"lyrics":          map[string]any{"type": []string{"string", "null"}},
-					"model":           map[string]any{"type": "string"},
-					"song_plan_id":    map[string]any{"type": "string"},
-					"sound_prompt":    map[string]any{"type": []string{"string", "null"}},
-					"title":           map[string]any{"type": []string{"string", "null"}},
-				},
-				"required": []string{"song_plan_id", "model"},
-			},
-		},
-		{
-			"name":  "generate_music",
-			"title": "Generate Music with Lyria",
-			"description": "Generate new music clips via Lyria 4 or Lyria 3.5 from a prompt, lyrics, or an existing song_plan_id, or run a zero-cost credit dry_run. " +
-				"Use to synthesize brand-new tracks or check credit budgets before spending. " +
-				"Do not use to modify, extend, or replace sections of an existing clip (use edit_music), to separate stems (use split_stems), or to draft a plan without audio (use write_song_plan). " +
-				"Returns generated clip_ids, titles, audio/WAV/cover URLs, durations, lyrics, and conversation_id (or a dry_run credit estimate). " +
-				"Spends account credits unless dry_run is true and may take 30 to 180 seconds; send Accept: text/event-stream with progressToken for live progress.",
-			"annotations": mcpCreativeAnnotations,
-			"inputSchema": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties": map[string]any{
-					"bpm": map[string]any{
-						"type":        "integer",
-						"minimum":     30,
-						"maximum":     240,
-						"description": "Optional target tempo in BPM (30 to 240).",
-					},
-					"conversation_id": map[string]any{
-						"type":        "string",
-						"description": "Optional existing FlowMusic conversation ID for multi-turn generation.",
-					},
-					"dry_run": map[string]any{
-						"type":        "boolean",
-						"default":     false,
-						"description": "Optional boolean. Set true to return estimated credit cost and budget check without spending credits or calling upstream.",
-					},
-					"duration_seconds": map[string]any{
-						"type":        "integer",
-						"minimum":     5,
-						"maximum":     307,
-						"description": "Optional target track duration in seconds (5 to 307 for Lyria 4; up to 240 for Lyria 3.5).",
-					},
-					"instrumental": map[string]any{
-						"type":        "boolean",
-						"default":     false,
-						"description": "Optional boolean. Set true to generate instrumental music with no vocals.",
-					},
-					"lyrics": map[string]any{
-						"type":        "string",
-						"description": "Optional song lyrics with section markers such as [Verse 1] and [Chorus].",
-					},
-					"max_credits": map[string]any{
+					"offset": map[string]any{
 						"type":        "integer",
 						"minimum":     0,
-						"description": "Optional fail-closed credit ceiling; refuses execution if estimated cost exceeds this integer.",
-					},
-					"mode": map[string]any{
-						"type":        "string",
-						"enum":        mcpGenerationModes,
-						"default":     "auto",
-						"description": "Optional dispatch mode: auto (default), chat (Producer orchestration), or direct (direct tool-call without rewrite).",
-					},
-					"model": map[string]any{
-						"type":        "string",
-						"enum":        mcpCanonicalModelIDs,
-						"default":     "lyria-4",
-						"description": "Optional canonical model ID: lyria-4 (default), lyria-4-fast, lyria-4-direct, lyria, lyria-fast, or lyria-direct.",
-					},
-					"negative_prompt": map[string]any{
-						"type":        "string",
-						"description": "Optional sonic elements, genres, or artifacts to exclude.",
-					},
-					"prompt": map[string]any{
-						"type":        "string",
-						"description": "Musical prompt describing style, mood, instruments, vocal tone, and production. Required unless lyrics, song_plan_id, or reference_clip_ids is provided.",
-					},
-					"prompt_strength": map[string]any{
-						"type":        "number",
-						"minimum":     0.01,
-						"maximum":     1.0,
-						"description": "Optional prompt adherence strength between 0.01 and 1.0 (Lyria 4).",
-					},
-					"reference_clip_ids": map[string]any{
-						"type":        "array",
-						"items":       map[string]any{"type": "string"},
-						"description": "Optional list of existing clip IDs to condition generation on reference audio (Lyria 4).",
-					},
-					"seed": map[string]any{
-						"type":        "integer",
-						"description": "Optional deterministic integer seed for reproducibility.",
-					},
-					"song_plan_id": map[string]any{
-						"type":        "string",
-						"description": "Optional opaque song_plan_id handle returned by write_song_plan.",
-					},
-					"title": map[string]any{
-						"type":        "string",
-						"description": "Optional track title.",
+						"maximum":     100000,
+						"default":     0,
+						"description": "Optional pagination offset (0 to 100000, default 0).",
 					},
 				},
 				"required": []string{},
@@ -438,148 +449,65 @@ func buildMCPToolDefinitions() []map[string]any {
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"clips":             map[string]any{"type": "array", "items": mcpClipItemOutputSchema},
-					"conversation_id":   map[string]any{"type": []string{"string", "null"}},
-					"dry_run":           map[string]any{"type": "boolean"},
-					"estimated_credits": map[string]any{"type": []string{"integer", "null"}},
-					"job_id":            map[string]any{"type": []string{"string", "null"}},
-					"max_credits":       map[string]any{"type": []string{"integer", "null"}},
-					"mode":              map[string]any{"type": "string"},
-					"model":             map[string]any{"type": "string"},
-					"within_budget":     map[string]any{"type": []string{"boolean", "null"}},
+					"clips": map[string]any{"type": "array", "items": mcpClipItemOutputSchema},
+					"count": map[string]any{"type": "integer"},
 				},
-				"required": []string{"dry_run", "model", "mode"},
+				"required": []string{"count", "clips"},
 			},
 		},
 		{
-			"name":  "edit_music",
-			"title": "Edit Existing Music Clip",
-			"description": "Edit an existing FlowMusic clip by reference_clip_id using extend, replace (inpaint), cover, stem, translate, modify, trim, or tempo modes. " +
-				"Use to iterate on an already generated clip without starting from scratch, or dry_run to check credit cost. " +
-				"Do not use to create a brand-new song without a reference clip (use generate_music) or to extract isolated stem files (use split_stems). " +
-				"Returns resulting clip_ids, titles, audio/WAV URLs, durations, and conversation_id (or a dry_run credit estimate). " +
-				"Trim and tempo edits cost 0 credits; generative edits spend credits unless dry_run is true.",
-			"annotations": mcpCreativeAnnotations,
+			"name":  "list_models",
+			"title": "List FlowMusic Lyria Models",
+			"description": "List canonical FlowMusic2API Lyria 4 and Lyria 3.5 model profiles with max duration, sample rate, output formats, direct mode flag, and capabilities. " +
+				"Use before generating music when choosing between standard Producer chat, fast mode, or direct tool-call models. " +
+				"Do not use for live health or account credit pool status (use get_capabilities) or to inspect existing tracks (use list_clips). " +
+				"Returns model IDs, upstream model names, duration limits, and optional alias entries. " +
+				"Pure local catalog lookup with no upstream network calls.",
+			"annotations": mcpReadOnlyLocalAnnotations,
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"bpm": map[string]any{
-						"type":        "integer",
-						"minimum":     30,
-						"maximum":     240,
-						"description": "Optional target BPM (30 to 240) for generative edits.",
-					},
-					"conversation_id": map[string]any{
-						"type":        "string",
-						"description": "Optional existing conversation ID for context.",
-					},
-					"dry_run": map[string]any{
+					"include_aliases": map[string]any{
 						"type":        "boolean",
 						"default":     false,
-						"description": "Optional boolean. Set true to estimate credits and verify max_credits without calling upstream.",
-					},
-					"edit_mode": map[string]any{
-						"type":        "string",
-						"enum":        mcpEditModes,
-						"description": "Required edit operation: extend, replace, cover, stem, translate, modify, trim, or tempo.",
-					},
-					"end_s": map[string]any{
-						"type":        "number",
-						"minimum":     0,
-						"description": "Optional region end time in seconds for replace or trim edits (must be greater than start_s).",
-					},
-					"extend_from_s": map[string]any{
-						"type":        "number",
-						"minimum":     0,
-						"description": "Optional timestamp in seconds from which to extend the clip when edit_mode is extend.",
-					},
-					"extend_s": map[string]any{
-						"type":        "number",
-						"minimum":     1,
-						"description": "Optional additional duration in seconds to append when edit_mode is extend.",
-					},
-					"instrumental": map[string]any{
-						"type":        "boolean",
-						"default":     false,
-						"description": "Optional boolean. Set true to make the edited result instrumental.",
-					},
-					"lyrics": map[string]any{
-						"type":        "string",
-						"description": "Optional updated lyrics for replace, cover, translate, or extend edits.",
-					},
-					"max_credits": map[string]any{
-						"type":        "integer",
-						"minimum":     0,
-						"description": "Optional fail-closed credit ceiling; refuses execution if estimated cost exceeds this value.",
-					},
-					"model": map[string]any{
-						"type":        "string",
-						"enum":        mcpCanonicalModelIDs,
-						"default":     "lyria-4",
-						"description": "Optional canonical model ID (defaults to lyria-4).",
-					},
-					"negative_prompt": map[string]any{
-						"type":        "string",
-						"description": "Optional sonic traits to avoid in the edited section.",
-					},
-					"prompt": map[string]any{
-						"type":        "string",
-						"description": "Optional musical instruction describing the desired edit, style transfer, or translation.",
-					},
-					"prompt_strength": map[string]any{
-						"type":        "number",
-						"minimum":     0.01,
-						"maximum":     1.0,
-						"description": "Optional prompt adherence strength between 0.01 and 1.0.",
-					},
-					"reference_clip_id": map[string]any{
-						"type":        "string",
-						"description": "Required existing FlowMusic clip ID to edit (from generate_music or list_clips).",
-					},
-					"seed": map[string]any{
-						"type":        "integer",
-						"description": "Optional deterministic integer seed.",
-					},
-					"semitones": map[string]any{
-						"type":        "number",
-						"minimum":     -24,
-						"maximum":     24,
-						"description": "Optional pitch shift in semitones (-24 to 24) when edit_mode is tempo.",
-					},
-					"speed": map[string]any{
-						"type":        "number",
-						"minimum":     0.25,
-						"maximum":     4.0,
-						"description": "Optional playback speed multiplier (0.25 to 4.0) when edit_mode is tempo.",
-					},
-					"start_s": map[string]any{
-						"type":        "number",
-						"minimum":     0,
-						"description": "Optional region start time in seconds for replace or trim edits.",
-					},
-					"title": map[string]any{
-						"type":        "string",
-						"description": "Optional output title for the edited clip.",
+						"description": "Optional boolean. Set true to include compatibility and deprecated aliases alongside canonical model IDs; defaults to false.",
 					},
 				},
-				"required": []string{"reference_clip_id", "edit_mode"},
+				"required": []string{},
 			},
 			"outputSchema": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"clips":             map[string]any{"type": "array", "items": mcpClipItemOutputSchema},
-					"conversation_id":   map[string]any{"type": []string{"string", "null"}},
-					"dry_run":           map[string]any{"type": "boolean"},
-					"edit_mode":         map[string]any{"type": "string"},
-					"estimated_credits": map[string]any{"type": []string{"integer", "null"}},
-					"job_id":            map[string]any{"type": []string{"string", "null"}},
-					"max_credits":       map[string]any{"type": []string{"integer", "null"}},
-					"model":             map[string]any{"type": "string"},
-					"within_budget":     map[string]any{"type": []string{"boolean", "null"}},
+					"count":         map[string]any{"type": "integer"},
+					"default_model": map[string]any{"type": "string"},
+					"models": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type":                 "object",
+							"additionalProperties": false,
+							"properties": map[string]any{
+								"aliases":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+								"capabilities":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+								"deprecated":           map[string]any{"type": "boolean"},
+								"description":          map[string]any{"type": "string"},
+								"direct":               map[string]any{"type": "boolean"},
+								"id":                   map[string]any{"type": "string"},
+								"is_alias":             map[string]any{"type": "boolean"},
+								"is_default":           map[string]any{"type": "boolean"},
+								"max_duration_seconds": map[string]any{"type": "number"},
+								"name":                 map[string]any{"type": "string"},
+								"output_formats":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+								"sample_rate_hz":       map[string]any{"type": "integer"},
+								"target":               map[string]any{"type": []string{"string", "null"}},
+								"upstream_model":       map[string]any{"type": "string"},
+							},
+							"required": []string{"id", "description", "upstream_model", "max_duration_seconds", "sample_rate_hz"},
+						},
+					},
 				},
-				"required": []string{"dry_run", "model", "edit_mode"},
+				"required": []string{"count", "default_model", "models"},
 			},
 		},
 		{
@@ -627,25 +555,30 @@ func buildMCPToolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":  "generate_lyrics",
-			"title": "Generate or Edit Song Lyrics",
-			"description": "Draft original song lyrics from a creative prompt, or revise existing lyrics according to an edit instruction. " +
-				"Use when you only need lyric text before calling generate_music or write_song_plan. " +
-				"Do not use to create a Lyria 4 song_plan_id handle (use write_song_plan) or to synthesize audio (use generate_music). " +
-				"Returns the generated or edited lyrics text, optional title, and mode (generate or edit). " +
-				"Calls FlowMusic's upstream lyric assistant without rendering audio.",
+			"name":  "write_song_plan",
+			"title": "Write Lyria 4 Song Plan",
+			"description": "Create a structured Lyria 4 song plan containing title, lyrics, sound prompt, and musical focus before rendering audio. " +
+				"Use when you want to inspect or approve lyrics and arrangement structure before spending credits on full audio synthesis. " +
+				"Do not use to render audio directly (use generate_music), to edit an existing clip (use edit_music), or to draft standalone lyrics without a plan handle (use generate_lyrics). " +
+				"Returns an opaque song_plan_id handle, conversation_id, title, lyrics, and sound_prompt for chaining into generate_music within the same workflow. " +
+				"Runs on Lyria 4 and requires an active FlowMusic account.",
 			"annotations": mcpCreativeAnnotations,
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"existing_lyrics": map[string]any{
+					"instrumental": map[string]any{
+						"type":        "boolean",
+						"default":     false,
+						"description": "Optional boolean. Set true to request an instrumental arrangement without vocals.",
+					},
+					"lyrics": map[string]any{
 						"type":        "string",
-						"description": "Optional existing lyrics text. When provided, revises these lyrics using prompt instead of drafting from scratch.",
+						"description": "Optional custom lyrics (up to 8000 chars) to incorporate into the song plan.",
 					},
 					"prompt": map[string]any{
 						"type":        "string",
-						"description": "Required lyric theme, mood, language, or revision instruction.",
+						"description": "Required musical brief (up to 4000 chars): genre, mood, instrumentation, vocals, title, BPM, duration (5-307s), or traits to avoid.",
 					},
 				},
 				"required": []string{"prompt"},
@@ -654,58 +587,15 @@ func buildMCPToolDefinitions() []map[string]any {
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"lyrics": map[string]any{"type": []string{"string", "null"}},
-					"mode":   map[string]any{"type": "string", "enum": []string{"generate", "edit"}},
-					"title":  map[string]any{"type": []string{"string", "null"}},
+					"conversation_id": map[string]any{"type": []string{"string", "null"}},
+					"focus":           map[string]any{"type": []string{"string", "null"}},
+					"lyrics":          map[string]any{"type": []string{"string", "null"}},
+					"model":           map[string]any{"type": "string"},
+					"song_plan_id":    map[string]any{"type": "string"},
+					"sound_prompt":    map[string]any{"type": []string{"string", "null"}},
+					"title":           map[string]any{"type": []string{"string", "null"}},
 				},
-				"required": []string{"mode", "lyrics"},
-			},
-		},
-		{
-			"name":  "list_clips",
-			"title": "List or Inspect FlowMusic Clips",
-			"description": "List generated clips from the active FlowMusic library or fetch detailed metadata, lyrics, and audio URLs for one specific clip_id. " +
-				"Use to discover reference_clip_id values before calling edit_music or split_stems, or to retrieve audio URLs for a known clip. " +
-				"Do not use to check service health or account credits (use get_capabilities) or to list Lyria model options (use list_models). " +
-				"Returns a count and normalized clip records containing clip_id, title, audio_url, wav_url, image_url, duration_seconds, and lyrics. " +
-				"Read-only upstream library query that does not consume a generation concurrency slot.",
-			"annotations": mcpReadOnlyAnnotations,
-			"inputSchema": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties": map[string]any{
-					"clip_id": map[string]any{
-						"type":        "string",
-						"description": "Optional exact FlowMusic clip ID to inspect a single clip. Omit to list library clips.",
-					},
-					"filter": map[string]any{
-						"type":        "string",
-						"description": "Optional library filter string when listing clips (ignored when clip_id is provided).",
-					},
-					"limit": map[string]any{
-						"type":        "integer",
-						"minimum":     1,
-						"maximum":     50,
-						"default":     20,
-						"description": "Optional maximum number of clips to return (1 to 50, default 20).",
-					},
-					"offset": map[string]any{
-						"type":        "integer",
-						"minimum":     0,
-						"default":     0,
-						"description": "Optional pagination offset (integer >= 0, default 0).",
-					},
-				},
-				"required": []string{},
-			},
-			"outputSchema": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties": map[string]any{
-					"clips": map[string]any{"type": "array", "items": mcpClipItemOutputSchema},
-					"count": map[string]any{"type": "integer"},
-				},
-				"required": []string{"count", "clips"},
+				"required": []string{"song_plan_id", "model"},
 			},
 		},
 	}
@@ -714,16 +604,16 @@ func buildMCPToolDefinitions() []map[string]any {
 func mcpResourcesList() []map[string]any {
 	return []map[string]any{
 		{
-			"description": "LLM-friendly Markdown guide for FlowMusic2API models, REST/Vertex endpoints, and MCP tools.",
-			"mimeType":    "text/plain; charset=utf-8",
-			"name":        "FlowMusic2API Guide (llms.txt)",
-			"uri":         "flowmusic://llms.txt",
-		},
-		{
 			"description": "Machine-readable FlowMusic2API service metadata, feature flags, and capability descriptor.",
 			"mimeType":    "application/json",
 			"name":        "FlowMusic2API Agent Descriptor (agent.json)",
 			"uri":         "flowmusic://agent.json",
+		},
+		{
+			"description": "LLM-friendly Markdown guide for FlowMusic2API models, REST/Vertex endpoints, and MCP tools.",
+			"mimeType":    "text/plain; charset=utf-8",
+			"name":        "FlowMusic2API Guide (llms.txt)",
+			"uri":         "flowmusic://llms.txt",
 		},
 		{
 			"description": "Full Lyria 4 and Lyria 3.5 model catalog including aliases and capability lists.",
@@ -739,22 +629,6 @@ func mcpPromptsList() []map[string]any {
 		{
 			"arguments": []map[string]any{
 				{
-					"description": "Musical brief describing genre, mood, instruments, vocal style, and theme.",
-					"name":        "brief",
-					"required":    true,
-				},
-				{
-					"description": "Optional Lyria 4 model profile (lyria-4, lyria-4-fast, or lyria-4-direct).",
-					"name":        "model",
-					"required":    false,
-				},
-			},
-			"description": "Plan a Lyria 4 track with write_song_plan, verify budget via dry_run, then render audio with generate_music.",
-			"name":        "song_plan_then_generate",
-		},
-		{
-			"arguments": []map[string]any{
-				{
 					"description": "Existing FlowMusic clip_id to inspect, extend or edit, and separate into stems.",
 					"name":        "clip_id",
 					"required":    true,
@@ -767,6 +641,22 @@ func mcpPromptsList() []map[string]any {
 			},
 			"description": "Inspect an existing clip with list_clips, apply an edit_music operation, and extract stems with split_stems.",
 			"name":        "clip_extend_and_stems",
+		},
+		{
+			"arguments": []map[string]any{
+				{
+					"description": "Musical brief describing genre, mood, instruments, vocal style, and theme.",
+					"name":        "brief",
+					"required":    true,
+				},
+				{
+					"description": "Optional Lyria 4 model profile (lyria-4, lyria-4-fast, or lyria-4-direct).",
+					"name":        "model",
+					"required":    false,
+				},
+			},
+			"description": "Plan a Lyria 4 track with write_song_plan, verify budget via dry_run, then render audio with generate_music.",
+			"name":        "song_plan_then_generate",
 		},
 	}
 }
@@ -821,6 +711,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if batch, ok := parsed.([]any); ok {
 		if len(batch) == 0 {
 			writeCanonicalJSON(w, http.StatusOK, mcpJSONRPCError(nil, -32600, "Invalid Request: empty batch", nil))
+			return
+		}
+		if len(batch) > mcpMaxBatchSize {
+			writeCanonicalJSON(w, http.StatusOK, mcpJSONRPCError(nil, -32600, fmt.Sprintf("Invalid Request: batch size %d exceeds maximum (%d)", len(batch), mcpMaxBatchSize), nil))
 			return
 		}
 		responses := make([]map[string]any, 0, len(batch))
@@ -925,7 +819,7 @@ func (s *Server) handleMCPSSEToolCall(
 					pct = 95
 				}
 			}
-			msg := strings.TrimSpace(progress.Message)
+			msg := sanitizeUntrustedText(progress.Message, 200)
 			if msg == "" {
 				msg = fmt.Sprintf("Running %s...", sanitizeUntrustedText(toolName, 40))
 			}
@@ -1023,6 +917,10 @@ func (s *Server) handleSingleMCPRPC(
 	}
 	rawID, hasID := req["id"]
 	id := normalizeMCPRPCID(rawID)
+
+	if ver, ok := req["jsonrpc"].(string); !ok || ver != "2.0" {
+		return mcpJSONRPCError(id, -32600, `Invalid Request: jsonrpc must be "2.0"`, nil)
+	}
 
 	method, _ := req["method"].(string)
 	method = strings.TrimSpace(method)
@@ -1195,18 +1093,37 @@ func (s *Server) handleSingleMCPRPC(
 
 		rawArgs, hasArgs := params["arguments"]
 		var args map[string]any
-		if !hasArgs {
+		switch {
+		case !hasArgs:
 			args = map[string]any{}
-		} else if m, ok := rawArgs.(map[string]any); ok {
-			args = m
-		} else {
-			errRes := mcpToolErr(mcpErrOpts{
-				Code:      "VALIDATION_ERROR",
-				Message:   "Tool arguments must be a JSON object.",
-				Retryable: true,
-				RetryHint: "Pass a JSON object matching the tool's inputSchema.",
-			})
-			return mcpJSONRPCResult(id, mcpWrapToolResult(errRes, resolvedVer, isStateless2026))
+		case rawArgs == nil:
+			if !mcpToolHasRequiredFields(name) {
+				args = map[string]any{}
+			} else {
+				errRes := mcpToolErr(mcpErrOpts{
+					Code:      "VALIDATION_ERROR",
+					Message:   "Tool arguments must be a JSON object (null is only accepted for tools with no required parameters).",
+					Retryable: false,
+					Fixable:   true,
+					RetryHint: "Pass a JSON object matching the tool's inputSchema.",
+				})
+				return mcpJSONRPCResult(id, mcpWrapToolResult(errRes, resolvedVer, isStateless2026))
+			}
+		default:
+			if m, ok := rawArgs.(map[string]any); ok {
+				args = m
+			} else if s, ok := rawArgs.(string); ok && strings.TrimSpace(s) == "" && !mcpToolHasRequiredFields(name) {
+				args = map[string]any{}
+			} else {
+				errRes := mcpToolErr(mcpErrOpts{
+					Code:      "VALIDATION_ERROR",
+					Message:   "Tool arguments must be a JSON object.",
+					Retryable: false,
+					Fixable:   true,
+					RetryHint: "Pass a JSON object matching the tool's inputSchema.",
+				})
+				return mcpJSONRPCResult(id, mcpWrapToolResult(errRes, resolvedVer, isStateless2026))
+			}
 		}
 
 		toolRes := s.executeMCPTool(ctx, name, args, onProgress)
@@ -1265,6 +1182,13 @@ func validateMCPProtocolEnvelope(method string, params map[string]any, headerVer
 			}, mcpDefaultProtocolVersion, false
 		}
 		metaVerStr = s
+	}
+
+	if headerVer != "" && metaVerStr != "" && headerVer != metaVerStr {
+		return &mcpProtoErr{
+			code:    -32602,
+			message: fmt.Sprintf("Mismatched MCP protocol version between Mcp-Protocol-Version header ('%s') and params._meta ('%s').", headerVer, metaVerStr),
+		}, mcpDefaultProtocolVersion, false
 	}
 
 	isStateless2026 := headerVer == mcpStatelessProtocolVersion || metaVerStr == mcpStatelessProtocolVersion
@@ -1361,10 +1285,10 @@ func renderMCPPrompt(name string, args map[string]any) (map[string]any, string) 
 		}
 		text := fmt.Sprintf(
 			"Plan and generate a Lyria 4 track for this brief: %s\n"+
-				"1. Call write_song_plan(prompt=..., model='%s') and review the returned song_plan_id, lyrics, and sound_prompt.\n"+
+				"1. Call write_song_plan(prompt=...) and review the returned song_plan_id, lyrics, and sound_prompt.\n"+
 				"2. Call generate_music(song_plan_id=..., model='%s', dry_run=true) to inspect estimated credits.\n"+
 				"3. Call generate_music(song_plan_id=..., model='%s', max_credits=10) to synthesize the final audio clips.",
-			brief, model, model, model,
+			brief, model, model,
 		)
 		return map[string]any{
 			"description": "Plan a Lyria 4 track with write_song_plan, verify budget via dry_run, then render audio with generate_music.",
@@ -1428,6 +1352,7 @@ func (s *Server) executeMCPTool(ctx context.Context, name string, args map[strin
 			Code:          "VALIDATION_ERROR",
 			Message:       fmt.Sprintf("Unknown tool '%s'.", sanitizeUntrustedText(name, mcpMaxEchoLen)),
 			Retryable:     false,
+			Fixable:       true,
 			AllowedValues: mcpToolNames(),
 			RetryHint:     fmt.Sprintf("Call one of the published tools: %s.", strings.Join(mcpToolNames(), ", ")),
 		})
@@ -1435,11 +1360,7 @@ func (s *Server) executeMCPTool(ctx context.Context, name string, args map[strin
 }
 
 func (s *Server) mcpToolListModels(args map[string]any) map[string]any {
-	if errRes := rejectUnknownKeys(args, []string{"direct_only", "include_aliases"}); errRes != nil {
-		return errRes
-	}
-	directOnly, errRes := parseOptBool(args, "direct_only", false)
-	if errRes != nil {
+	if errRes := rejectUnknownKeys(args, []string{"include_aliases"}); errRes != nil {
 		return errRes
 	}
 	includeAliases, errRes := parseOptBool(args, "include_aliases", false)
@@ -1450,12 +1371,9 @@ func (s *Server) mcpToolListModels(args map[string]any) map[string]any {
 	defs := domain.GenerationModels()
 	items := make([]map[string]any, 0, len(defs))
 	for _, m := range defs {
-		if directOnly && !m.Direct {
-			continue
-		}
 		items = append(items, map[string]any{
-			"aliases":              m.Aliases,
-			"capabilities":         m.Capabilities,
+			"aliases":              nonNilStringSlice(m.Aliases),
+			"capabilities":         nonNilStringSlice(m.Capabilities),
 			"deprecated":           false,
 			"description":          m.Description,
 			"direct":               m.Direct,
@@ -1464,7 +1382,7 @@ func (s *Server) mcpToolListModels(args map[string]any) map[string]any {
 			"is_default":           m.IsDefault,
 			"max_duration_seconds": m.MaxDurationSeconds,
 			"name":                 m.Name,
-			"output_formats":       m.OutputFormats,
+			"output_formats":       nonNilStringSlice(m.OutputFormats),
 			"sample_rate_hz":       m.SampleRateHz,
 			"target":               nil,
 			"upstream_model":       m.SelectedModel,
@@ -1473,7 +1391,7 @@ func (s *Server) mcpToolListModels(args map[string]any) map[string]any {
 			for _, alias := range m.Aliases {
 				items = append(items, map[string]any{
 					"aliases":              []string{},
-					"capabilities":         m.Capabilities,
+					"capabilities":         nonNilStringSlice(m.Capabilities),
 					"deprecated":           false,
 					"description":          "Alias of " + m.ID,
 					"direct":               m.Direct,
@@ -1482,7 +1400,7 @@ func (s *Server) mcpToolListModels(args map[string]any) map[string]any {
 					"is_default":           false,
 					"max_duration_seconds": m.MaxDurationSeconds,
 					"name":                 m.Name,
-					"output_formats":       m.OutputFormats,
+					"output_formats":       nonNilStringSlice(m.OutputFormats),
 					"sample_rate_hz":       m.SampleRateHz,
 					"target":               m.ID,
 					"upstream_model":       m.SelectedModel,
@@ -1491,7 +1409,7 @@ func (s *Server) mcpToolListModels(args map[string]any) map[string]any {
 			for _, alias := range m.DeprecatedAliases {
 				items = append(items, map[string]any{
 					"aliases":              []string{},
-					"capabilities":         m.Capabilities,
+					"capabilities":         nonNilStringSlice(m.Capabilities),
 					"deprecated":           true,
 					"description":          "Deprecated alias of " + m.ID,
 					"direct":               m.Direct,
@@ -1500,7 +1418,7 @@ func (s *Server) mcpToolListModels(args map[string]any) map[string]any {
 					"is_default":           false,
 					"max_duration_seconds": m.MaxDurationSeconds,
 					"name":                 m.Name,
-					"output_formats":       m.OutputFormats,
+					"output_formats":       nonNilStringSlice(m.OutputFormats),
 					"sample_rate_hz":       m.SampleRateHz,
 					"target":               m.ID,
 					"upstream_model":       m.SelectedModel,
@@ -1580,39 +1498,15 @@ func (s *Server) mcpToolGetCapabilities(ctx context.Context, args map[string]any
 }
 
 func (s *Server) mcpToolWriteSongPlan(ctx context.Context, args map[string]any) map[string]any {
-	allowed := []string{"bpm", "conversation_id", "duration_seconds", "instrumental", "lyrics", "model", "negative_prompt", "prompt", "reference_clip_ids", "title"}
+	allowed := []string{"instrumental", "lyrics", "prompt"}
 	if errRes := rejectUnknownKeys(args, allowed); errRes != nil {
 		return errRes
 	}
-	prompt, errRes := parseReqString(args, "prompt")
+	prompt, errRes := parseReqStringWithCap(args, "prompt", mcpMaxPromptRunes)
 	if errRes != nil {
 		return errRes
 	}
-	model, errRes := parseOptEnum(args, "model", mcpLyria4ModelIDs, "lyria-4")
-	if errRes != nil {
-		return errRes
-	}
-	title, errRes := parseOptString(args, "title")
-	if errRes != nil {
-		return errRes
-	}
-	lyrics, errRes := parseOptString(args, "lyrics")
-	if errRes != nil {
-		return errRes
-	}
-	negPrompt, errRes := parseOptString(args, "negative_prompt")
-	if errRes != nil {
-		return errRes
-	}
-	convID, errRes := parseOptString(args, "conversation_id")
-	if errRes != nil {
-		return errRes
-	}
-	bpm, errRes := parseOptInt(args, "bpm", 30, 240)
-	if errRes != nil {
-		return errRes
-	}
-	dur, errRes := parseOptInt(args, "duration_seconds", 5, 307)
+	lyrics, errRes := parseOptStringWithCap(args, "lyrics", mcpMaxLyricsRunes)
 	if errRes != nil {
 		return errRes
 	}
@@ -1620,33 +1514,19 @@ func (s *Server) mcpToolWriteSongPlan(ctx context.Context, args map[string]any) 
 	if errRes != nil {
 		return errRes
 	}
-	refIDs, errRes := parseOptClipIDSlice(args, "reference_clip_ids")
-	if errRes != nil {
-		return errRes
-	}
 
 	req := svc.StudioSongPlanRequest{
-		Prompt:           prompt,
-		Model:            model,
-		ConversationID:   convID,
-		Title:            title,
-		Lyrics:           lyrics,
-		NegativePrompt:   negPrompt,
-		Instrumental:     instrumental,
-		ReferenceClipIDs: refIDs,
-	}
-	if bpm != nil {
-		req.BPM = int(*bpm)
-	}
-	if dur != nil {
-		req.DurationSeconds = int(*dur)
+		Prompt:       prompt,
+		Model:        domain.DefaultGenerationModelID,
+		Lyrics:       lyrics,
+		Instrumental: instrumental,
 	}
 
 	res, err := s.studio.WriteSongPlan(ctx, req)
 	if err != nil {
-		return mapStudioErrToMCP(err)
+		return mapStudioErrToMCP(err, true)
 	}
-	resModel := firstNonEmpty(res.Model, model)
+	resModel := firstNonEmpty(res.Model, domain.DefaultGenerationModelID)
 	structured := map[string]any{
 		"conversation_id": nullableString(res.ConversationID),
 		"focus":           nullableString(res.Focus),
@@ -1656,30 +1536,41 @@ func (s *Server) mcpToolWriteSongPlan(ctx context.Context, args map[string]any) 
 		"sound_prompt":    nullableString(res.SoundPrompt),
 		"title":           nullableString(res.Title),
 	}
-	text := fmt.Sprintf("Created Lyria 4 song plan song_plan_id=%s title=%q model=%s.", res.SongPlanID, firstNonEmpty(res.Title, "Untitled"), resModel)
+	safeTitle := sanitizeUntrustedText(firstNonEmpty(res.Title, "Untitled"), 120)
+	text := fmt.Sprintf("Created Lyria 4 song plan song_plan_id=%s title=%q model=%s.", sanitizeUntrustedText(res.SongPlanID, 128), safeTitle, resModel)
 	return mcpToolOk(structured, text)
 }
 
 func (s *Server) mcpToolGenerateMusic(ctx context.Context, args map[string]any, onProgress svc.ProgressFunc) map[string]any {
 	allowed := []string{
-		"bpm", "conversation_id", "dry_run", "duration_seconds", "instrumental",
-		"lyrics", "max_credits", "mode", "model", "negative_prompt", "prompt",
-		"prompt_strength", "reference_clip_ids", "seed", "song_plan_id", "title",
+		"dry_run", "instrumental", "lyrics", "max_credits",
+		"model", "prompt", "reference_clip_ids", "song_plan_id",
 	}
 	if errRes := rejectUnknownKeys(args, allowed); errRes != nil {
 		return errRes
 	}
-	prompt, errRes := parseOptString(args, "prompt")
+	prompt, errRes := parseOptStringWithCap(args, "prompt", mcpMaxPromptRunes)
 	if errRes != nil {
 		return errRes
 	}
-	lyrics, errRes := parseOptString(args, "lyrics")
+	lyrics, errRes := parseOptStringWithCap(args, "lyrics", mcpMaxLyricsRunes)
 	if errRes != nil {
 		return errRes
 	}
-	songPlanID, errRes := parseOptString(args, "song_plan_id")
+	songPlanID, errRes := parseOptStringWithCap(args, "song_plan_id", 128)
 	if errRes != nil {
 		return errRes
+	}
+	if songPlanID != "" {
+		if err := validateClipID(songPlanID); err != nil {
+			return mcpToolErr(mcpErrOpts{
+				Code:      "VALIDATION_ERROR",
+				Message:   fmt.Sprintf("Invalid song_plan_id '%s': must start with an alphanumeric character and match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ without '..'.", sanitizeUntrustedText(songPlanID, mcpMaxEchoLen)),
+				Retryable: false,
+				Fixable:   true,
+				RetryHint: "Pass a song_plan_id returned by write_song_plan.",
+			})
+		}
 	}
 	refIDs, errRes := parseOptClipIDSlice(args, "reference_clip_ids")
 	if errRes != nil {
@@ -1689,7 +1580,8 @@ func (s *Server) mcpToolGenerateMusic(ctx context.Context, args map[string]any, 
 		return mcpToolErr(mcpErrOpts{
 			Code:      "VALIDATION_ERROR",
 			Message:   "At least one of 'prompt', 'lyrics', 'song_plan_id', or 'reference_clip_ids' is required.",
-			Retryable: true,
+			Retryable: false,
+			Fixable:   true,
 			RetryHint: "Provide a musical 'prompt' (or a 'song_plan_id' from write_song_plan) and retry.",
 		})
 	}
@@ -1697,39 +1589,7 @@ func (s *Server) mcpToolGenerateMusic(ctx context.Context, args map[string]any, 
 	if errRes != nil {
 		return errRes
 	}
-	mode, errRes := parseOptEnum(args, "mode", mcpGenerationModes, "auto")
-	if errRes != nil {
-		return errRes
-	}
-	title, errRes := parseOptString(args, "title")
-	if errRes != nil {
-		return errRes
-	}
-	negPrompt, errRes := parseOptString(args, "negative_prompt")
-	if errRes != nil {
-		return errRes
-	}
-	convID, errRes := parseOptString(args, "conversation_id")
-	if errRes != nil {
-		return errRes
-	}
-	bpm, errRes := parseOptInt(args, "bpm", 30, 240)
-	if errRes != nil {
-		return errRes
-	}
-	dur, errRes := parseOptInt(args, "duration_seconds", 5, 307)
-	if errRes != nil {
-		return errRes
-	}
 	instrumental, errRes := parseOptBool(args, "instrumental", false)
-	if errRes != nil {
-		return errRes
-	}
-	seed, errRes := parseOptInt(args, "seed", math.MinInt64, math.MaxInt64)
-	if errRes != nil {
-		return errRes
-	}
-	promptStrength, errRes := parseOptFloat(args, "prompt_strength", 0.01, 1.0)
 	if errRes != nil {
 		return errRes
 	}
@@ -1748,22 +1608,16 @@ func (s *Server) mcpToolGenerateMusic(ctx context.Context, args map[string]any, 
 		maxCredits = &v
 	}
 
-	dispatchMode := mode
-	if dispatchMode == "auto" {
-		if isLyria4DirectModel(model) {
-			dispatchMode = "direct"
-		} else {
-			dispatchMode = ""
-		}
+	dispatchMode := ""
+	outMode := "auto"
+	if isLyria4DirectModel(model) || model == "lyria-direct" || songPlanID != "" || len(refIDs) > 0 || lyrics != "" || instrumental {
+		dispatchMode = "direct"
+		outMode = "direct"
 	}
 
 	if dryRun {
 		est := svc.EstimateMusicCredits(model, "")
 		within := svc.CheckCreditBudget(est, maxCredits) == nil
-		outMode := mode
-		if outMode == "" {
-			outMode = "auto"
-		}
 		var maxCredVal any
 		if maxCredits != nil {
 			maxCredVal = *maxCredits
@@ -1784,7 +1638,8 @@ func (s *Server) mcpToolGenerateMusic(ctx context.Context, args map[string]any, 
 			return mcpToolErr(mcpErrOpts{
 				Code:      "BUDGET_EXCEEDED",
 				Message:   fmt.Sprintf("Estimated cost (%d credits) exceeds max_credits (%d).", est, *maxCredits),
-				Retryable: true,
+				Retryable: false,
+				Fixable:   true,
 				RetryHint: fmt.Sprintf("Increase max_credits to at least %d or omit max_credits to proceed.", est),
 			})
 		}
@@ -1795,27 +1650,16 @@ func (s *Server) mcpToolGenerateMusic(ctx context.Context, args map[string]any, 
 		Prompt:           prompt,
 		Model:            model,
 		Mode:             dispatchMode,
-		ConversationID:   convID,
 		SongPlanID:       songPlanID,
-		Title:            title,
 		Lyrics:           lyrics,
-		NegativePrompt:   negPrompt,
 		Instrumental:     instrumental,
-		Seed:             seed,
-		PromptStrength:   promptStrength,
 		ReferenceClipIDs: refIDs,
 		MaxCredits:       maxCredits,
-	}
-	if bpm != nil {
-		req.BPM = int(*bpm)
-	}
-	if dur != nil {
-		req.DurationSeconds = int(*dur)
 	}
 
 	out, err := s.studio.GenerateMusic(ctx, req, onProgress)
 	if err != nil {
-		return mapStudioErrToMCP(err)
+		return mapStudioErrToMCP(err, true)
 	}
 	clips := formatMCPClipsFromOutput(out.Clips)
 	structured := map[string]any{
@@ -1825,7 +1669,7 @@ func (s *Server) mcpToolGenerateMusic(ctx context.Context, args map[string]any, 
 		"estimated_credits": nil,
 		"job_id":            nullableString(out.JobID),
 		"max_credits":       nullableIntPtr(maxCredits),
-		"mode":              firstNonEmpty(dispatchMode, "auto"),
+		"mode":              outMode,
 		"model":             model,
 		"within_budget":     nil,
 	}
@@ -1835,23 +1679,22 @@ func (s *Server) mcpToolGenerateMusic(ctx context.Context, args map[string]any, 
 
 func (s *Server) mcpToolEditMusic(ctx context.Context, args map[string]any, onProgress svc.ProgressFunc) map[string]any {
 	allowed := []string{
-		"bpm", "conversation_id", "dry_run", "edit_mode", "end_s", "extend_from_s",
-		"extend_s", "instrumental", "lyrics", "max_credits", "model", "negative_prompt",
-		"prompt", "prompt_strength", "reference_clip_id", "seed", "semitones", "speed",
-		"start_s", "title",
+		"dry_run", "edit_mode", "end_s", "lyrics", "max_credits",
+		"prompt", "reference_clip_id", "semitones", "speed", "start_s",
 	}
 	if errRes := rejectUnknownKeys(args, allowed); errRes != nil {
 		return errRes
 	}
-	refClipID, errRes := parseReqString(args, "reference_clip_id")
+	refClipID, errRes := parseReqStringWithCap(args, "reference_clip_id", 128)
 	if errRes != nil {
 		return errRes
 	}
 	if err := validateClipID(refClipID); err != nil {
 		return mcpToolErr(mcpErrOpts{
 			Code:      "VALIDATION_ERROR",
-			Message:   fmt.Sprintf("Invalid reference_clip_id '%s': must match ^[A-Za-z0-9._-]{1,128}$.", sanitizeUntrustedText(refClipID, mcpMaxEchoLen)),
-			Retryable: true,
+			Message:   fmt.Sprintf("Invalid reference_clip_id '%s': must start with an alphanumeric character and match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ without '..'.", sanitizeUntrustedText(refClipID, mcpMaxEchoLen)),
+			Retryable: false,
+			Fixable:   true,
 			RetryHint: "Pass a clip_id returned by generate_music or list_clips.",
 		})
 	}
@@ -1859,35 +1702,12 @@ func (s *Server) mcpToolEditMusic(ctx context.Context, args map[string]any, onPr
 	if errRes != nil {
 		return errRes
 	}
-	model, errRes := parseOptEnum(args, "model", mcpCanonicalModelIDs, domain.DefaultGenerationModelID)
+	model := domain.DefaultGenerationModelID
+	prompt, errRes := parseOptStringWithCap(args, "prompt", mcpMaxPromptRunes)
 	if errRes != nil {
 		return errRes
 	}
-	prompt, errRes := parseOptString(args, "prompt")
-	if errRes != nil {
-		return errRes
-	}
-	title, errRes := parseOptString(args, "title")
-	if errRes != nil {
-		return errRes
-	}
-	lyrics, errRes := parseOptString(args, "lyrics")
-	if errRes != nil {
-		return errRes
-	}
-	negPrompt, errRes := parseOptString(args, "negative_prompt")
-	if errRes != nil {
-		return errRes
-	}
-	convID, errRes := parseOptString(args, "conversation_id")
-	if errRes != nil {
-		return errRes
-	}
-	bpm, errRes := parseOptInt(args, "bpm", 30, 240)
-	if errRes != nil {
-		return errRes
-	}
-	instrumental, errRes := parseOptBool(args, "instrumental", false)
+	lyrics, errRes := parseOptStringWithCap(args, "lyrics", mcpMaxLyricsRunes)
 	if errRes != nil {
 		return errRes
 	}
@@ -1903,31 +1723,48 @@ func (s *Server) mcpToolEditMusic(ctx context.Context, args map[string]any, onPr
 		return mcpToolErr(mcpErrOpts{
 			Code:      "VALIDATION_ERROR",
 			Message:   "Argument 'end_s' must be strictly greater than 'start_s'.",
-			Retryable: true,
+			Retryable: false,
+			Fixable:   true,
 			RetryHint: "Pass start_s < end_s in seconds.",
 		})
 	}
-	extendFromS, errRes := parseOptFloat(args, "extend_from_s", 0, 3600)
-	if errRes != nil {
-		return errRes
+	if (editMode == "trim" || editMode == "replace") && (startS == nil || endS == nil) {
+		return mcpToolErr(mcpErrOpts{
+			Code:      "VALIDATION_ERROR",
+			Message:   fmt.Sprintf("edit_mode '%s' requires both 'start_s' and 'end_s' with end_s > start_s.", editMode),
+			Retryable: false,
+			Fixable:   true,
+			RetryHint: "Provide numeric start_s and end_s in seconds (for example start_s: 0, end_s: 30).",
+		})
 	}
-	extendS, errRes := parseOptFloat(args, "extend_s", 1, 307)
-	if errRes != nil {
-		return errRes
+	var extendS float64
+	if editMode == "extend" && endS != nil {
+		if startS == nil {
+			return mcpToolErr(mcpErrOpts{
+				Code:      "VALIDATION_ERROR",
+				Message:   "Argument 'end_s' for edit_mode 'extend' requires 'start_s' to compute the extension span.",
+				Retryable: false,
+				Fixable:   true,
+				RetryHint: "Provide both start_s and end_s (1 to 307 seconds apart), or omit end_s to extend by the default 30 seconds.",
+			})
+		}
+		span := *endS - *startS
+		if span < 1 || span > 307 {
+			return mcpToolErr(mcpErrOpts{
+				Code:      "VALIDATION_ERROR",
+				Message:   fmt.Sprintf("Extension span (end_s - start_s = %g) must be between 1 and 307 seconds.", span),
+				Retryable: false,
+				Fixable:   true,
+				RetryHint: "Adjust start_s and end_s so end_s - start_s is between 1 and 307 seconds.",
+			})
+		}
+		extendS = span
 	}
 	speed, errRes := parseOptFloat(args, "speed", 0.25, 4.0)
 	if errRes != nil {
 		return errRes
 	}
 	semitones, errRes := parseOptFloat(args, "semitones", -24, 24)
-	if errRes != nil {
-		return errRes
-	}
-	promptStrength, errRes := parseOptFloat(args, "prompt_strength", 0.01, 1.0)
-	if errRes != nil {
-		return errRes
-	}
-	seed, errRes := parseOptInt(args, "seed", math.MinInt64, math.MaxInt64)
 	if errRes != nil {
 		return errRes
 	}
@@ -1953,7 +1790,8 @@ func (s *Server) mcpToolEditMusic(ctx context.Context, args map[string]any, onPr
 			return mcpToolErr(mcpErrOpts{
 				Code:      "BUDGET_EXCEEDED",
 				Message:   fmt.Sprintf("Estimated cost (%d credits) exceeds max_credits (%d).", est, *maxCredits),
-				Retryable: true,
+				Retryable: false,
+				Fixable:   true,
 				RetryHint: fmt.Sprintf("Increase max_credits to at least %d or use trim/tempo (0 credits).", est),
 			})
 		}
@@ -1976,31 +1814,19 @@ func (s *Server) mcpToolEditMusic(ctx context.Context, args map[string]any, onPr
 		ReferenceClipID: refClipID,
 		EditMode:        editMode,
 		Prompt:          prompt,
-		NegativePrompt:  negPrompt,
 		Model:           model,
-		ConversationID:  convID,
-		Title:           title,
 		Lyrics:          lyrics,
-		Instrumental:    instrumental,
 		StartS:          startS,
 		EndS:            endS,
+		ExtendS:         extendS,
 		Speed:           speed,
 		Semitones:       semitones,
-		ExtendFromS:     extendFromS,
-		PromptStrength:  promptStrength,
-		Seed:            seed,
 		MaxCredits:      maxCredits,
-	}
-	if bpm != nil {
-		req.BPM = int(*bpm)
-	}
-	if extendS != nil {
-		req.ExtendS = *extendS
 	}
 
 	out, err := s.studio.EditMusic(ctx, req, onProgress)
 	if err != nil {
-		return mapStudioErrToMCP(err)
+		return mapStudioErrToMCP(err, true)
 	}
 	clips := formatMCPClipsFromOutput(out.Clips)
 	structured := map[string]any{
@@ -2022,21 +1848,22 @@ func (s *Server) mcpToolSplitStems(ctx context.Context, args map[string]any) map
 	if errRes := rejectUnknownKeys(args, []string{"clip_id"}); errRes != nil {
 		return errRes
 	}
-	clipID, errRes := parseReqString(args, "clip_id")
+	clipID, errRes := parseReqStringWithCap(args, "clip_id", 128)
 	if errRes != nil {
 		return errRes
 	}
 	if err := validateClipID(clipID); err != nil {
 		return mcpToolErr(mcpErrOpts{
 			Code:      "VALIDATION_ERROR",
-			Message:   fmt.Sprintf("Invalid clip_id '%s': must match ^[A-Za-z0-9._-]{1,128}$.", sanitizeUntrustedText(clipID, mcpMaxEchoLen)),
-			Retryable: true,
+			Message:   fmt.Sprintf("Invalid clip_id '%s': must start with an alphanumeric character and match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ without '..'.", sanitizeUntrustedText(clipID, mcpMaxEchoLen)),
+			Retryable: false,
+			Fixable:   true,
 			RetryHint: "Pass a clip_id returned by generate_music or list_clips.",
 		})
 	}
 	stems, err := s.studio.SplitStems(ctx, clipID, false)
 	if err != nil {
-		return mapStudioErrToMCP(err)
+		return mapStudioErrToMCP(err, true)
 	}
 	items := make([]map[string]any, 0, len(stems))
 	var names []string
@@ -2047,7 +1874,7 @@ func (s *Server) mcpToolSplitStems(ctx context.Context, args map[string]any) map
 			"size":         st.Size,
 			"url":          nullableString(st.URL),
 		})
-		names = append(names, st.Name)
+		names = append(names, sanitizeUntrustedText(st.Name, 40))
 	}
 	structured := map[string]any{
 		"clip_id": clipID,
@@ -2062,11 +1889,11 @@ func (s *Server) mcpToolGenerateLyrics(ctx context.Context, args map[string]any)
 	if errRes := rejectUnknownKeys(args, []string{"existing_lyrics", "prompt"}); errRes != nil {
 		return errRes
 	}
-	prompt, errRes := parseReqString(args, "prompt")
+	prompt, errRes := parseReqStringWithCap(args, "prompt", mcpMaxPromptRunes)
 	if errRes != nil {
 		return errRes
 	}
-	existing, errRes := parseOptString(args, "existing_lyrics")
+	existing, errRes := parseOptStringWithCap(args, "existing_lyrics", mcpMaxLyricsRunes)
 	if errRes != nil {
 		return errRes
 	}
@@ -2082,7 +1909,7 @@ func (s *Server) mcpToolGenerateLyrics(ctx context.Context, args map[string]any)
 		res, err = s.studio.GenerateLyrics(ctx, prompt)
 	}
 	if err != nil {
-		return mapStudioErrToMCP(err)
+		return mapStudioErrToMCP(err, false)
 	}
 	lyricsText := firstNonEmpty(stringFromMap(res, "lyrics"), stringFromMap(res, "text"), stringFromMap(res, "content"))
 	titleText := stringFromMap(res, "title")
@@ -2091,7 +1918,7 @@ func (s *Server) mcpToolGenerateLyrics(ctx context.Context, args map[string]any)
 		"mode":   mode,
 		"title":  nullableString(titleText),
 	}
-	text := lyricsText
+	text := sanitizeMultilineOutput(lyricsText, mcpMaxTextContentRunes)
 	if text == "" {
 		text = fmt.Sprintf("Lyrics %s completed.", mode)
 	}
@@ -2099,14 +1926,10 @@ func (s *Server) mcpToolGenerateLyrics(ctx context.Context, args map[string]any)
 }
 
 func (s *Server) mcpToolListClips(ctx context.Context, args map[string]any) map[string]any {
-	if errRes := rejectUnknownKeys(args, []string{"clip_id", "filter", "limit", "offset"}); errRes != nil {
+	if errRes := rejectUnknownKeys(args, []string{"clip_id", "limit", "offset"}); errRes != nil {
 		return errRes
 	}
-	clipID, errRes := parseOptString(args, "clip_id")
-	if errRes != nil {
-		return errRes
-	}
-	filter, errRes := parseOptString(args, "filter")
+	clipID, errRes := parseOptStringWithCap(args, "clip_id", 128)
 	if errRes != nil {
 		return errRes
 	}
@@ -2123,20 +1946,22 @@ func (s *Server) mcpToolListClips(ctx context.Context, args map[string]any) map[
 		if err := validateClipID(clipID); err != nil {
 			return mcpToolErr(mcpErrOpts{
 				Code:      "VALIDATION_ERROR",
-				Message:   fmt.Sprintf("Invalid clip_id '%s': must match ^[A-Za-z0-9._-]{1,128}$.", sanitizeUntrustedText(clipID, mcpMaxEchoLen)),
-				Retryable: true,
+				Message:   fmt.Sprintf("Invalid clip_id '%s': must start with an alphanumeric character and match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ without '..'.", sanitizeUntrustedText(clipID, mcpMaxEchoLen)),
+				Retryable: false,
+				Fixable:   true,
 				RetryHint: "Pass a valid clip_id or omit clip_id to list library clips.",
 			})
 		}
 		clip, err := s.studio.GetClipByID(ctx, clipID)
 		if err != nil {
-			return mapStudioErrToMCP(err)
+			return mapStudioErrToMCP(err, false)
 		}
 		if clip == nil {
 			return mcpToolErr(mcpErrOpts{
 				Code:      "NOT_FOUND",
 				Message:   fmt.Sprintf("Clip '%s' was not found.", sanitizeUntrustedText(clipID, mcpMaxEchoLen)),
 				Retryable: false,
+				Fixable:   true,
 				RetryHint: "Call list_clips without clip_id to list available clip IDs.",
 			})
 		}
@@ -2156,9 +1981,9 @@ func (s *Server) mcpToolListClips(ctx context.Context, args map[string]any) map[
 	if offsetPtr != nil {
 		offset = int(*offsetPtr)
 	}
-	clips, err := s.studio.ListAccountClips(ctx, limit, offset, filter)
+	clips, err := s.studio.ListAccountClips(ctx, limit, offset, "")
 	if err != nil {
-		return mapStudioErrToMCP(err)
+		return mapStudioErrToMCP(err, false)
 	}
 	items := make([]map[string]any, 0, len(clips))
 	for _, c := range clips {
@@ -2221,33 +2046,55 @@ func formatMCPClipFromResult(c svc.ClipResult) map[string]any {
 
 func summarizeMCPClips(header string, clips []map[string]any) string {
 	if len(clips) == 0 {
-		return header + "."
+		return sanitizeUntrustedText(header, 200) + "."
 	}
-	lines := []string{header + ":"}
+	lines := []string{sanitizeUntrustedText(header, 200) + ":"}
 	for _, c := range clips {
 		urlStr := ""
 		if u, ok := c["audio_url"].(string); ok && u != "" {
-			urlStr = " | audio=" + u
+			urlStr = " | audio=" + sanitizeUntrustedText(u, 256)
 		}
-		lines = append(lines, fmt.Sprintf("- %s: %s%s", c["clip_id"], c["title"], urlStr))
+		cid := sanitizeUntrustedText(fmt.Sprint(c["clip_id"]), 128)
+		title := sanitizeUntrustedText(fmt.Sprint(c["title"]), 120)
+		lines = append(lines, fmt.Sprintf("- %s: %s%s", cid, title, urlStr))
 	}
-	return strings.Join(lines, "\n")
+	return sanitizeMultilineOutput(strings.Join(lines, "\n"), mcpMaxTextContentRunes)
 }
 
-func mapStudioErrToMCP(err error) map[string]any {
+func mapStudioErrToMCP(err error, isMutation bool) map[string]any {
 	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		if isMutation {
+			return mcpToolErr(mcpErrOpts{
+				Code:      "UPSTREAM_TIMEOUT",
+				Message:   "Upstream music operation timed out before completion; side-effect state is ambiguous.",
+				Retryable: false,
+				Fixable:   false,
+				Outcome:   "ambiguous",
+				RetryHint: "The upstream job may still have completed; call list_clips to verify before re-running.",
+			})
+		}
+		return mcpToolErr(mcpErrOpts{
+			Code:      "UPSTREAM_TIMEOUT",
+			Message:   "Upstream read query timed out.",
+			Retryable: true,
+			Fixable:   false,
+			RetryHint: "Retry the read call or check service health via get_capabilities.",
+		})
 	case errors.Is(err, svc.ErrCreditBudgetExceeded):
 		return mcpToolErr(mcpErrOpts{
 			Code:      "BUDGET_EXCEEDED",
 			Message:   sanitizeUntrustedText(err.Error(), 200),
-			Retryable: true,
+			Retryable: false,
+			Fixable:   true,
 			RetryHint: "Increase max_credits or run with dry_run: true to inspect estimated credit cost.",
 		})
 	case errors.Is(err, svc.ErrInvalidInput), svc.IsModerationForbidden(err):
 		return mcpToolErr(mcpErrOpts{
 			Code:      "VALIDATION_ERROR",
 			Message:   sanitizeUntrustedText(err.Error(), 200),
-			Retryable: true,
+			Retryable: false,
+			Fixable:   true,
 			RetryHint: "Adjust the prompt or parameters to satisfy FlowMusic constraints and retry.",
 		})
 	case errors.Is(err, store.ErrNotFound):
@@ -2255,6 +2102,7 @@ func mapStudioErrToMCP(err error) map[string]any {
 			Code:      "NOT_FOUND",
 			Message:   sanitizeUntrustedText(err.Error(), 200),
 			Retryable: false,
+			Fixable:   true,
 			RetryHint: "Verify the clip_id or call list_clips to inspect available resources.",
 		})
 	}
@@ -2265,6 +2113,7 @@ func mapStudioErrToMCP(err error) map[string]any {
 				Code:      "RATE_LIMITED",
 				Message:   sanitizeUntrustedText(err.Error(), 200),
 				Retryable: true,
+				Fixable:   false,
 				RetryHint: "Wait briefly and retry, or check account pool health via get_capabilities.",
 			})
 		case http.StatusPaymentRequired:
@@ -2272,6 +2121,7 @@ func mapStudioErrToMCP(err error) map[string]any {
 				Code:      "INSUFFICIENT_CREDITS",
 				Message:   sanitizeUntrustedText(err.Error(), 200),
 				Retryable: false,
+				Fixable:   false,
 				RetryHint: "Check active account credit balances via get_capabilities.",
 			})
 		case http.StatusNotFound:
@@ -2279,13 +2129,15 @@ func mapStudioErrToMCP(err error) map[string]any {
 				Code:      "NOT_FOUND",
 				Message:   sanitizeUntrustedText(err.Error(), 200),
 				Retryable: false,
+				Fixable:   true,
 				RetryHint: "Verify the referenced clip_id or song_plan_id exists.",
 			})
 		case http.StatusBadRequest, http.StatusUnprocessableEntity:
 			return mcpToolErr(mcpErrOpts{
 				Code:      "VALIDATION_ERROR",
 				Message:   sanitizeUntrustedText(err.Error(), 200),
-				Retryable: true,
+				Retryable: false,
+				Fixable:   true,
 				RetryHint: "Fix the rejected input parameter and retry.",
 			})
 		}
@@ -2294,6 +2146,7 @@ func mapStudioErrToMCP(err error) map[string]any {
 		Code:      "UPSTREAM_UNAVAILABLE",
 		Message:   sanitizeUntrustedText(err.Error(), 200),
 		Retryable: true,
+		Fixable:   false,
 		RetryHint: "Check service and account pool health with get_capabilities, then retry.",
 	})
 }
@@ -2302,6 +2155,8 @@ type mcpErrOpts struct {
 	Code          string
 	Message       string
 	Retryable     bool
+	Fixable       bool
+	Outcome       string
 	RetryHint     string
 	AllowedValues []string
 	AllowedKeys   []string
@@ -2318,9 +2173,13 @@ func mcpToolOk(structured map[string]any, text string) map[string]any {
 func mcpToolErr(opts mcpErrOpts) map[string]any {
 	errObj := map[string]any{
 		"code":       opts.Code,
+		"fixable":    opts.Fixable,
 		"message":    opts.Message,
 		"retry_hint": opts.RetryHint,
 		"retryable":  opts.Retryable,
+	}
+	if opts.Outcome != "" {
+		errObj["outcome"] = opts.Outcome
 	}
 	if len(opts.AllowedValues) > 0 {
 		errObj["allowed_values"] = opts.AllowedValues
@@ -2377,20 +2236,22 @@ func rejectUnknownKeys(args map[string]any, allowed []string) map[string]any {
 	return mcpToolErr(mcpErrOpts{
 		Code:        "VALIDATION_ERROR",
 		Message:     fmt.Sprintf("Unexpected argument key(s): %s.", strings.Join(sanitized, ", ")),
-		Retryable:   true,
+		Retryable:   false,
+		Fixable:     true,
 		AllowedKeys: allowed,
 		DidYouMean:  dym,
 		RetryHint:   hint,
 	})
 }
 
-func parseReqString(args map[string]any, key string) (string, map[string]any) {
+func parseReqStringWithCap(args map[string]any, key string, maxRunes int) (string, map[string]any) {
 	raw, exists := args[key]
 	if !exists {
 		return "", mcpToolErr(mcpErrOpts{
 			Code:      "VALIDATION_ERROR",
 			Message:   fmt.Sprintf("Missing required argument '%s'.", key),
-			Retryable: true,
+			Retryable: false,
+			Fixable:   true,
 			RetryHint: fmt.Sprintf("Provide a non-empty string for '%s'.", key),
 		})
 	}
@@ -2399,14 +2260,34 @@ func parseReqString(args map[string]any, key string) (string, map[string]any) {
 		return "", mcpToolErr(mcpErrOpts{
 			Code:      "VALIDATION_ERROR",
 			Message:   fmt.Sprintf("Argument '%s' must be a non-empty string (null is not allowed).", key),
-			Retryable: true,
+			Retryable: false,
+			Fixable:   true,
 			RetryHint: fmt.Sprintf("Pass a non-empty string for '%s'.", key),
 		})
 	}
-	return strings.TrimSpace(s), nil
+	if strings.ContainsRune(s, 0) {
+		return "", mcpToolErr(mcpErrOpts{
+			Code:      "VALIDATION_ERROR",
+			Message:   fmt.Sprintf("Argument '%s' contains an invalid NUL character.", key),
+			Retryable: false,
+			Fixable:   true,
+			RetryHint: fmt.Sprintf("Remove control characters from '%s' and retry.", key),
+		})
+	}
+	trimmed := strings.TrimSpace(s)
+	if maxRunes > 0 && len([]rune(trimmed)) > maxRunes {
+		return "", mcpToolErr(mcpErrOpts{
+			Code:      "VALIDATION_ERROR",
+			Message:   fmt.Sprintf("Argument '%s' exceeds maximum length of %d characters.", key, maxRunes),
+			Retryable: false,
+			Fixable:   true,
+			RetryHint: fmt.Sprintf("Shorten '%s' to at most %d characters.", key, maxRunes),
+		})
+	}
+	return trimmed, nil
 }
 
-func parseOptString(args map[string]any, key string) (string, map[string]any) {
+func parseOptStringWithCap(args map[string]any, key string, maxRunes int) (string, map[string]any) {
 	raw, exists := args[key]
 	if !exists {
 		return "", nil
@@ -2416,15 +2297,35 @@ func parseOptString(args map[string]any, key string) (string, map[string]any) {
 		return "", mcpToolErr(mcpErrOpts{
 			Code:      "VALIDATION_ERROR",
 			Message:   fmt.Sprintf("Argument '%s' must be a string when provided (null is not allowed).", key),
-			Retryable: true,
+			Retryable: false,
+			Fixable:   true,
 			RetryHint: fmt.Sprintf("Pass a string for '%s' or omit it.", key),
 		})
 	}
-	return strings.TrimSpace(s), nil
+	if strings.ContainsRune(s, 0) {
+		return "", mcpToolErr(mcpErrOpts{
+			Code:      "VALIDATION_ERROR",
+			Message:   fmt.Sprintf("Argument '%s' contains an invalid NUL character.", key),
+			Retryable: false,
+			Fixable:   true,
+			RetryHint: fmt.Sprintf("Remove control characters from '%s' and retry.", key),
+		})
+	}
+	trimmed := strings.TrimSpace(s)
+	if maxRunes > 0 && len([]rune(trimmed)) > maxRunes {
+		return "", mcpToolErr(mcpErrOpts{
+			Code:      "VALIDATION_ERROR",
+			Message:   fmt.Sprintf("Argument '%s' exceeds maximum length of %d characters.", key, maxRunes),
+			Retryable: false,
+			Fixable:   true,
+			RetryHint: fmt.Sprintf("Shorten '%s' to at most %d characters.", key, maxRunes),
+		})
+	}
+	return trimmed, nil
 }
 
 func parseReqEnum(args map[string]any, key string, allowed []string) (string, map[string]any) {
-	val, errRes := parseReqString(args, key)
+	val, errRes := parseReqStringWithCap(args, key, 64)
 	if errRes != nil {
 		return "", errRes
 	}
@@ -2437,7 +2338,8 @@ func parseReqEnum(args map[string]any, key string, allowed []string) (string, ma
 		return "", mcpToolErr(mcpErrOpts{
 			Code:          "VALIDATION_ERROR",
 			Message:       fmt.Sprintf("Invalid value '%s' for '%s'.", sanitizeUntrustedText(val, mcpMaxEchoLen), key),
-			Retryable:     true,
+			Retryable:     false,
+			Fixable:       true,
 			AllowedValues: allowed,
 			DidYouMean:    dym,
 			RetryHint:     fmt.Sprintf("Set '%s' to one of: %s.", key, strings.Join(allowed, ", ")),
@@ -2456,7 +2358,8 @@ func parseOptEnum(args map[string]any, key string, allowed []string, fallback st
 		return "", mcpToolErr(mcpErrOpts{
 			Code:          "VALIDATION_ERROR",
 			Message:       fmt.Sprintf("Argument '%s' must be a non-empty string when provided (null is not allowed).", key),
-			Retryable:     true,
+			Retryable:     false,
+			Fixable:       true,
 			AllowedValues: allowed,
 			RetryHint:     fmt.Sprintf("Set '%s' to one of (%s) or omit it.", key, strings.Join(allowed, ", ")),
 		})
@@ -2470,7 +2373,8 @@ func parseOptEnum(args map[string]any, key string, allowed []string, fallback st
 		return "", mcpToolErr(mcpErrOpts{
 			Code:          "VALIDATION_ERROR",
 			Message:       fmt.Sprintf("Invalid value '%s' for '%s'.", sanitizeUntrustedText(s, mcpMaxEchoLen), key),
-			Retryable:     true,
+			Retryable:     false,
+			Fixable:       true,
 			AllowedValues: allowed,
 			DidYouMean:    dym,
 			RetryHint:     fmt.Sprintf("Set '%s' to one of (%s) or omit it.", key, strings.Join(allowed, ", ")),
@@ -2489,7 +2393,8 @@ func parseOptBool(args map[string]any, key string, fallback bool) (bool, map[str
 		return false, mcpToolErr(mcpErrOpts{
 			Code:          "VALIDATION_ERROR",
 			Message:       fmt.Sprintf("Argument '%s' must be a boolean (true or false; null is not allowed).", key),
-			Retryable:     true,
+			Retryable:     false,
+			Fixable:       true,
 			AllowedValues: []string{"true", "false"},
 			RetryHint:     fmt.Sprintf("Pass true or false for '%s', or omit it.", key),
 		})
@@ -2510,7 +2415,8 @@ func parseOptInt(args map[string]any, key string, minVal, maxVal int64) (*int64,
 			return nil, mcpToolErr(mcpErrOpts{
 				Code:      "VALIDATION_ERROR",
 				Message:   fmt.Sprintf("Argument '%s' must be an integer (null and floats are not allowed).", key),
-				Retryable: true,
+				Retryable: false,
+				Fixable:   true,
 				RetryHint: fmt.Sprintf("Pass an integer between %d and %d for '%s'.", minVal, maxVal, key),
 			})
 		}
@@ -2520,7 +2426,8 @@ func parseOptInt(args map[string]any, key string, minVal, maxVal int64) (*int64,
 			return nil, mcpToolErr(mcpErrOpts{
 				Code:      "VALIDATION_ERROR",
 				Message:   fmt.Sprintf("Argument '%s' must be a finite integer.", key),
-				Retryable: true,
+				Retryable: false,
+				Fixable:   true,
 				RetryHint: fmt.Sprintf("Pass an integer between %d and %d for '%s'.", minVal, maxVal, key),
 			})
 		}
@@ -2529,7 +2436,8 @@ func parseOptInt(args map[string]any, key string, minVal, maxVal int64) (*int64,
 		return nil, mcpToolErr(mcpErrOpts{
 			Code:      "VALIDATION_ERROR",
 			Message:   fmt.Sprintf("Argument '%s' must be an integer (null is not allowed).", key),
-			Retryable: true,
+			Retryable: false,
+			Fixable:   true,
 			RetryHint: fmt.Sprintf("Pass an integer for '%s' or omit it.", key),
 		})
 	}
@@ -2537,7 +2445,8 @@ func parseOptInt(args map[string]any, key string, minVal, maxVal int64) (*int64,
 		return nil, mcpToolErr(mcpErrOpts{
 			Code:      "VALIDATION_ERROR",
 			Message:   fmt.Sprintf("Argument '%s' (%d) is out of range [%d, %d].", key, parsed, minVal, maxVal),
-			Retryable: true,
+			Retryable: false,
+			Fixable:   true,
 			RetryHint: fmt.Sprintf("Pass an integer between %d and %d for '%s'.", minVal, maxVal, key),
 		})
 	}
@@ -2557,7 +2466,8 @@ func parseOptFloat(args map[string]any, key string, minVal, maxVal float64) (*fl
 			return nil, mcpToolErr(mcpErrOpts{
 				Code:      "VALIDATION_ERROR",
 				Message:   fmt.Sprintf("Argument '%s' must be a finite number.", key),
-				Retryable: true,
+				Retryable: false,
+				Fixable:   true,
 				RetryHint: fmt.Sprintf("Pass a number between %g and %g for '%s'.", minVal, maxVal, key),
 			})
 		}
@@ -2567,7 +2477,8 @@ func parseOptFloat(args map[string]any, key string, minVal, maxVal float64) (*fl
 			return nil, mcpToolErr(mcpErrOpts{
 				Code:      "VALIDATION_ERROR",
 				Message:   fmt.Sprintf("Argument '%s' must be a finite number.", key),
-				Retryable: true,
+				Retryable: false,
+				Fixable:   true,
 				RetryHint: fmt.Sprintf("Pass a number between %g and %g for '%s'.", minVal, maxVal, key),
 			})
 		}
@@ -2576,7 +2487,8 @@ func parseOptFloat(args map[string]any, key string, minVal, maxVal float64) (*fl
 		return nil, mcpToolErr(mcpErrOpts{
 			Code:      "VALIDATION_ERROR",
 			Message:   fmt.Sprintf("Argument '%s' must be a number (null is not allowed).", key),
-			Retryable: true,
+			Retryable: false,
+			Fixable:   true,
 			RetryHint: fmt.Sprintf("Pass a number between %g and %g for '%s', or omit it.", minVal, maxVal, key),
 		})
 	}
@@ -2584,7 +2496,8 @@ func parseOptFloat(args map[string]any, key string, minVal, maxVal float64) (*fl
 		return nil, mcpToolErr(mcpErrOpts{
 			Code:      "VALIDATION_ERROR",
 			Message:   fmt.Sprintf("Argument '%s' (%g) is out of range [%g, %g].", key, parsed, minVal, maxVal),
-			Retryable: true,
+			Retryable: false,
+			Fixable:   true,
 			RetryHint: fmt.Sprintf("Pass a number between %g and %g for '%s'.", minVal, maxVal, key),
 		})
 	}
@@ -2601,8 +2514,18 @@ func parseOptClipIDSlice(args map[string]any, key string) ([]string, map[string]
 		return nil, mcpToolErr(mcpErrOpts{
 			Code:      "VALIDATION_ERROR",
 			Message:   fmt.Sprintf("Argument '%s' must be an array of clip ID strings (null is not allowed).", key),
-			Retryable: true,
+			Retryable: false,
+			Fixable:   true,
 			RetryHint: fmt.Sprintf("Pass an array of valid clip IDs for '%s', or omit it.", key),
+		})
+	}
+	if len(arr) > mcpMaxReferenceClipIDs {
+		return nil, mcpToolErr(mcpErrOpts{
+			Code:      "VALIDATION_ERROR",
+			Message:   fmt.Sprintf("Argument '%s' exceeds maximum of %d clip IDs.", key, mcpMaxReferenceClipIDs),
+			Retryable: false,
+			Fixable:   true,
+			RetryHint: fmt.Sprintf("Pass at most %d clip IDs in '%s'.", mcpMaxReferenceClipIDs, key),
 		})
 	}
 	out := make([]string, 0, len(arr))
@@ -2612,7 +2535,8 @@ func parseOptClipIDSlice(args map[string]any, key string) ([]string, map[string]
 			return nil, mcpToolErr(mcpErrOpts{
 				Code:      "VALIDATION_ERROR",
 				Message:   fmt.Sprintf("Element %s[%d] must be a non-empty clip ID string.", key, i),
-				Retryable: true,
+				Retryable: false,
+				Fixable:   true,
 				RetryHint: "Pass only non-empty clip_id strings returned by generate_music or list_clips.",
 			})
 		}
@@ -2621,13 +2545,50 @@ func parseOptClipIDSlice(args map[string]any, key string) ([]string, map[string]
 			return nil, mcpToolErr(mcpErrOpts{
 				Code:      "VALIDATION_ERROR",
 				Message:   fmt.Sprintf("Element %s[%d] ('%s') has invalid clip_id format.", key, i, sanitizeUntrustedText(trimmed, mcpMaxEchoLen)),
-				Retryable: true,
-				RetryHint: "Clip IDs must match ^[A-Za-z0-9._-]{1,128}$.",
+				Retryable: false,
+				Fixable:   true,
+				RetryHint: "Clip IDs must start with an alphanumeric character and match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ without '..'.",
 			})
 		}
 		out = append(out, trimmed)
 	}
 	return out, nil
+}
+
+func nonNilStringSlice(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func sanitizeMultilineOutput(raw string, maxRunes int) string {
+	cleaned := mcpANSICSIRe.ReplaceAllString(raw, "")
+	cleaned = mcpANSIOSCRe.ReplaceAllString(cleaned, "")
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	for _, r := range cleaned {
+		if (r >= 0x202A && r <= 0x202E) ||
+			(r >= 0x2066 && r <= 0x2069) ||
+			(r >= 0x200B && r <= 0x200F) ||
+			r == 0x061C || r == 0xFEFF {
+			continue
+		}
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := strings.TrimSpace(b.String())
+	runes := []rune(out)
+	if maxRunes > 0 && len(runes) > maxRunes {
+		const suffix = "\n...[truncated]"
+		if maxRunes <= len(suffix) {
+			return string(runes[:maxRunes])
+		}
+		return string(runes[:maxRunes-len(suffix)]) + suffix
+	}
+	return out
 }
 
 func nullableString(s string) any {
