@@ -1192,3 +1192,21 @@ func TestGuestUsageBoundDateAndGlobalCount(t *testing.T) {
 		t.Fatalf("GetTodayGlobalGuestUsage() = %d err=%v, want 3", global, err)
 	}
 }
+
+func TestSQLitePingUsesReaderPoolWhileWriterBusy(t *testing.T) {
+	ctx := context.Background()
+	db := newTestStore(t)
+
+	// Hold the single SQLite writer connection inside an active transaction.
+	tx, err := db.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx() error = %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	pingCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	if err := db.Ping(pingCtx); err != nil {
+		t.Fatalf("Ping() blocked or failed while writer tx active: %v", err)
+	}
+}

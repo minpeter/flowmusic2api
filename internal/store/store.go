@@ -207,7 +207,7 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) Ping(ctx context.Context) error {
-	return s.db.PingContext(ctx)
+	return s.reader().PingContext(ctx)
 }
 
 func (s *Store) Migrate(ctx context.Context) error {

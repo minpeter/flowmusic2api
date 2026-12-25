@@ -671,3 +671,40 @@ func TestMCPCatalogDumpForLinter(t *testing.T) {
 		_ = dumpPath
 	}
 }
+
+func TestPrecomputedHealthAndDiscoveryContentLength(t *testing.T) {
+	rig := newHTTPTestRig(t)
+	ts := rig.Server
+	t.Cleanup(ts.Close)
+
+	for _, ep := range []string{"/health", "/v1/models", "/llms.txt", "/.well-known/agent.json"} {
+		getResp, err := http.Get(ts.URL + ep)
+		if err != nil {
+			t.Fatalf("GET %s error = %v", ep, err)
+		}
+		body, _ := io.ReadAll(getResp.Body)
+		_ = getResp.Body.Close()
+		if getResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", ep, getResp.StatusCode)
+		}
+		if getResp.ContentLength != int64(len(body)) {
+			t.Fatalf("GET %s Content-Length = %d, want %d", ep, getResp.ContentLength, len(body))
+		}
+
+		headResp, err := http.Head(ts.URL + ep)
+		if err != nil {
+			t.Fatalf("HEAD %s error = %v", ep, err)
+		}
+		headBody, _ := io.ReadAll(headResp.Body)
+		_ = headResp.Body.Close()
+		if headResp.StatusCode != http.StatusOK {
+			t.Fatalf("HEAD %s status = %d, want 200", ep, headResp.StatusCode)
+		}
+		if len(headBody) != 0 {
+			t.Fatalf("HEAD %s returned non-empty body (%d bytes)", ep, len(headBody))
+		}
+		if headResp.ContentLength != int64(len(body)) {
+			t.Fatalf("HEAD %s Content-Length = %d, want %d", ep, headResp.ContentLength, len(body))
+		}
+	}
+}

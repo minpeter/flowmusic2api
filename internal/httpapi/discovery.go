@@ -252,28 +252,54 @@ func (s *Server) buildAgentJSON() map[string]any {
 	}
 }
 
+func (s *Server) ensureDiscoveryCache() {
+	s.discoveryOnce.Do(func() {
+		s.llmsTxt = s.buildLlmsTxt()
+		s.llmsTxtBytes = []byte(s.llmsTxt)
+		s.llmsTxtLen = strconv.Itoa(len(s.llmsTxtBytes))
+
+		agentDoc := s.buildAgentJSON()
+		if raw, err := json.Marshal(agentDoc); err == nil {
+			s.agentJSONBytes = raw
+			s.agentJSONLen = strconv.Itoa(len(raw))
+		}
+		if pretty, err := json.MarshalIndent(agentDoc, "", "  "); err == nil {
+			s.agentJSONPretty = string(pretty)
+		}
+	})
+}
+
+func (s *Server) cachedLlmsTxt() string {
+	s.ensureDiscoveryCache()
+	return s.llmsTxt
+}
+
+func (s *Server) cachedAgentJSONPretty() string {
+	s.ensureDiscoveryCache()
+	return s.agentJSONPretty
+}
+
 func (s *Server) handleLlmsTxt(w http.ResponseWriter, r *http.Request) {
-	body := []byte(s.buildLlmsTxt())
+	s.ensureDiscoveryCache()
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.Header().Set("Content-Length", s.llmsTxtLen)
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return
 	}
-	_, _ = w.Write(body)
+	_, _ = w.Write(s.llmsTxtBytes)
 }
 
 func (s *Server) handleAgentJSON(w http.ResponseWriter, r *http.Request) {
-	raw, err := json.Marshal(s.buildAgentJSON())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+	s.ensureDiscoveryCache()
+	if len(s.agentJSONBytes) == 0 {
+		raw, err := json.Marshal(s.buildAgentJSON())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		writePrecomputedJSON(w, r, http.StatusOK, raw, strconv.Itoa(len(raw)))
 		return
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
-	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodHead {
-		return
-	}
-	_, _ = w.Write(raw)
+	writePrecomputedJSON(w, r, http.StatusOK, s.agentJSONBytes, s.agentJSONLen)
 }

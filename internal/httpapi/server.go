@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,10 +41,23 @@ type Server struct {
 	revokedTokens       map[string]int64
 	guestMu             sync.Mutex
 	guestBusy           map[string]int
+	healthOKJSON        []byte
+	healthOKLen         string
+	discoveryOnce       sync.Once
+	llmsTxt             string
+	llmsTxtBytes        []byte
+	llmsTxtLen          string
+	agentJSONBytes      []byte
+	agentJSONLen        string
+	agentJSONPretty     string
 }
 
 func New(cfg config.Config, db *store.Store, flow *service.FlowMusicClient, accounts *service.AccountService, generation *service.GenerationService) *Server {
 	var cacheRef = generation.Cache()
+	healthOKJSON, _ := json.Marshal(map[string]any{"status": "ok", "app": cfg.AppName})
+	if len(healthOKJSON) > 0 {
+		healthOKJSON = append(healthOKJSON, '\n')
+	}
 	return &Server{
 		cfg:                 cfg,
 		db:                  db,
@@ -54,6 +68,8 @@ func New(cfg config.Config, db *store.Store, flow *service.FlowMusicClient, acco
 		adminJWTSecretBytes: []byte(cfg.AdminJWTSecret),
 		revokedTokens:       make(map[string]int64),
 		guestBusy:           make(map[string]int),
+		healthOKJSON:        healthOKJSON,
+		healthOKLen:         strconv.Itoa(len(healthOKJSON)),
 	}
 }
 
@@ -457,12 +473,15 @@ func (s *Server) servePage(name string) http.HandlerFunc {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	status := "ok"
 	if err := s.db.Ping(r.Context()); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "error", "error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": status, "app": s.cfg.AppName})
+	if len(s.healthOKJSON) > 0 {
+		writePrecomputedJSON(w, r, http.StatusOK, s.healthOKJSON, s.healthOKLen)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "app": s.cfg.AppName})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {

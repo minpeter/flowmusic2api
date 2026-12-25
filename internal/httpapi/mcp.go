@@ -126,10 +126,15 @@ var (
 		"required": []string{"clip_id", "title", "audio_url"},
 	}
 
-	mcpToolsOnce     sync.Once
-	mcpToolsCached   []map[string]any
-	mcpToolNamesArr  []string
-	mcpToolHasReqMap map[string]bool
+	mcpToolsOnce         sync.Once
+	mcpToolsCached       []map[string]any
+	mcpToolsLegacyCached []map[string]any
+	mcpToolNamesArr      []string
+	mcpToolHasReqMap     map[string]bool
+	mcpResourcesOnce     sync.Once
+	mcpResourcesCached   []map[string]any
+	mcpPromptsOnce       sync.Once
+	mcpPromptsCached     []map[string]any
 )
 
 func mcpToolsList() []map[string]any {
@@ -139,6 +144,7 @@ func mcpToolsList() []map[string]any {
 			return fmt.Sprint(tools[i]["name"]) < fmt.Sprint(tools[j]["name"])
 		})
 		mcpToolsCached = tools
+		mcpToolsLegacyCached = make([]map[string]any, 0, len(mcpToolsCached))
 		mcpToolNamesArr = make([]string, 0, len(mcpToolsCached))
 		mcpToolHasReqMap = make(map[string]bool, len(mcpToolsCached))
 		for _, t := range mcpToolsCached {
@@ -149,6 +155,14 @@ func mcpToolsList() []map[string]any {
 					mcpToolHasReqMap[name] = true
 				}
 			}
+			cp := make(map[string]any, len(t))
+			for k, v := range t {
+				if k == "outputSchema" {
+					continue
+				}
+				cp[k] = v
+			}
+			mcpToolsLegacyCached = append(mcpToolsLegacyCached, cp)
 		}
 	})
 	return mcpToolsCached
@@ -602,63 +616,69 @@ func buildMCPToolDefinitions() []map[string]any {
 }
 
 func mcpResourcesList() []map[string]any {
-	return []map[string]any{
-		{
-			"description": "Machine-readable FlowMusic2API service metadata, feature flags, and capability descriptor.",
-			"mimeType":    "application/json",
-			"name":        "FlowMusic2API Agent Descriptor (agent.json)",
-			"uri":         "flowmusic://agent.json",
-		},
-		{
-			"description": "LLM-friendly Markdown guide for FlowMusic2API models, REST/Vertex endpoints, and MCP tools.",
-			"mimeType":    "text/plain; charset=utf-8",
-			"name":        "FlowMusic2API Guide (llms.txt)",
-			"uri":         "flowmusic://llms.txt",
-		},
-		{
-			"description": "Full Lyria 4 and Lyria 3.5 model catalog including aliases and capability lists.",
-			"mimeType":    "application/json",
-			"name":        "FlowMusic2API Model Catalog (models.json)",
-			"uri":         "flowmusic://models.json",
-		},
-	}
+	mcpResourcesOnce.Do(func() {
+		mcpResourcesCached = []map[string]any{
+			{
+				"description": "Machine-readable FlowMusic2API service metadata, feature flags, and capability descriptor.",
+				"mimeType":    "application/json",
+				"name":        "FlowMusic2API Agent Descriptor (agent.json)",
+				"uri":         "flowmusic://agent.json",
+			},
+			{
+				"description": "LLM-friendly Markdown guide for FlowMusic2API models, REST/Vertex endpoints, and MCP tools.",
+				"mimeType":    "text/plain; charset=utf-8",
+				"name":        "FlowMusic2API Guide (llms.txt)",
+				"uri":         "flowmusic://llms.txt",
+			},
+			{
+				"description": "Full Lyria 4 and Lyria 3.5 model catalog including aliases and capability lists.",
+				"mimeType":    "application/json",
+				"name":        "FlowMusic2API Model Catalog (models.json)",
+				"uri":         "flowmusic://models.json",
+			},
+		}
+	})
+	return mcpResourcesCached
 }
 
 func mcpPromptsList() []map[string]any {
-	return []map[string]any{
-		{
-			"arguments": []map[string]any{
-				{
-					"description": "Existing FlowMusic clip_id to inspect, extend or edit, and separate into stems.",
-					"name":        "clip_id",
-					"required":    true,
+	mcpPromptsOnce.Do(func() {
+		mcpPromptsCached = []map[string]any{
+			{
+				"arguments": []map[string]any{
+					{
+						"description": "Existing FlowMusic clip_id to inspect, extend or edit, and separate into stems.",
+						"name":        "clip_id",
+						"required":    true,
+					},
+					{
+						"description": "Optional musical direction for the edit or extension.",
+						"name":        "direction",
+						"required":    false,
+					},
 				},
-				{
-					"description": "Optional musical direction for the edit or extension.",
-					"name":        "direction",
-					"required":    false,
-				},
+				"description": "Inspect an existing clip with list_clips, apply an edit_music operation, and extract stems with split_stems.",
+				"name":        "clip_extend_and_stems",
 			},
-			"description": "Inspect an existing clip with list_clips, apply an edit_music operation, and extract stems with split_stems.",
-			"name":        "clip_extend_and_stems",
-		},
-		{
-			"arguments": []map[string]any{
-				{
-					"description": "Musical brief describing genre, mood, instruments, vocal style, and theme.",
-					"name":        "brief",
-					"required":    true,
+			{
+				"arguments": []map[string]any{
+					{
+						"description": "Musical brief describing genre, mood, instruments, vocal style, and theme.",
+						"name":        "brief",
+						"required":    true,
+					},
+					{
+						"description": "Optional Lyria 4 model profile (lyria-4, lyria-4-fast, or lyria-4-direct).",
+						"name":        "model",
+						"required":    false,
+					},
 				},
-				{
-					"description": "Optional Lyria 4 model profile (lyria-4, lyria-4-fast, or lyria-4-direct).",
-					"name":        "model",
-					"required":    false,
-				},
+				"description": "Plan a Lyria 4 track with write_song_plan, verify budget via dry_run, then render audio with generate_music.",
+				"name":        "song_plan_then_generate",
 			},
-			"description": "Plan a Lyria 4 track with write_song_plan, verify budget via dry_run, then render audio with generate_music.",
-			"name":        "song_plan_then_generate",
-		},
-	}
+		}
+	})
+	return mcpPromptsCached
 }
 
 func (s *Server) handleMCPMethodNotAllowed(w http.ResponseWriter, r *http.Request) {
@@ -1003,7 +1023,7 @@ func (s *Server) handleSingleMCPRPC(
 				"contents": []map[string]any{
 					{
 						"mimeType": "text/plain; charset=utf-8",
-						"text":     s.buildLlmsTxt(),
+						"text":     s.cachedLlmsTxt(),
 						"uri":      "flowmusic://llms.txt",
 					},
 				},
@@ -1013,12 +1033,11 @@ func (s *Server) handleSingleMCPRPC(
 			}
 			return mcpJSONRPCResult(id, res)
 		case "flowmusic://agent.json":
-			rawAgent, _ := json.MarshalIndent(s.buildAgentJSON(), "", "  ")
 			res := map[string]any{
 				"contents": []map[string]any{
 					{
 						"mimeType": "application/json",
-						"text":     string(rawAgent),
+						"text":     s.cachedAgentJSONPretty(),
 						"uri":      "flowmusic://agent.json",
 					},
 				},
@@ -1028,15 +1047,11 @@ func (s *Server) handleSingleMCPRPC(
 			}
 			return mcpJSONRPCResult(id, res)
 		case "flowmusic://models.json":
-			rawModels, _ := json.MarshalIndent(map[string]any{
-				"default_model": domain.DefaultGenerationModelID,
-				"models":        flowMusicModels(true),
-			}, "", "  ")
 			res := map[string]any{
 				"contents": []map[string]any{
 					{
 						"mimeType": "application/json",
-						"text":     string(rawModels),
+						"text":     precomputedModelsPrettyText,
 						"uri":      "flowmusic://models.json",
 					},
 				},
@@ -1244,18 +1259,7 @@ func mcpToolsForProtocol(resolvedVer string) []map[string]any {
 	if resolvedVer != mcpLegacyNoStructuredVer {
 		return base
 	}
-	out := make([]map[string]any, 0, len(base))
-	for _, t := range base {
-		cp := make(map[string]any, len(t))
-		for k, v := range t {
-			if k == "outputSchema" {
-				continue
-			}
-			cp[k] = v
-		}
-		out = append(out, cp)
-	}
-	return out
+	return mcpToolsLegacyCached
 }
 
 func mcpWrapToolResult(res map[string]any, resolvedVer string, isStateless2026 bool) map[string]any {

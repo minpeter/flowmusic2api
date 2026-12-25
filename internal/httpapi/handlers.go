@@ -575,37 +575,58 @@ func (s *Server) handleProxyTest(w http.ResponseWriter, r *http.Request) {
 
 var (
 	precomputedModelsJSON       []byte
+	precomputedModelsLen        string
 	precomputedModelAliasesJSON []byte
+	precomputedModelAliasesLen  string
 	precomputedModelDetailJSON  map[string][]byte
+	precomputedModelDetailLen   map[string]string
 	precomputedBaseModels       []map[string]any
+	precomputedAllModels        []map[string]any
+	precomputedModelsPrettyText string
 )
 
 func init() {
 	precomputedBaseModels = buildFlowMusicModels(false)
-	allModels := buildFlowMusicModels(true)
+	precomputedAllModels = buildFlowMusicModels(true)
 	precomputedModelsJSON, _ = json.Marshal(map[string]any{"object": "list", "data": precomputedBaseModels})
-	precomputedModelAliasesJSON, _ = json.Marshal(map[string]any{"object": "list", "data": allModels})
-	precomputedModelDetailJSON = make(map[string][]byte, len(allModels))
-	for _, model := range allModels {
+	precomputedModelsLen = strconv.Itoa(len(precomputedModelsJSON))
+	precomputedModelAliasesJSON, _ = json.Marshal(map[string]any{"object": "list", "data": precomputedAllModels})
+	precomputedModelAliasesLen = strconv.Itoa(len(precomputedModelAliasesJSON))
+	precomputedModelDetailJSON = make(map[string][]byte, len(precomputedAllModels))
+	precomputedModelDetailLen = make(map[string]string, len(precomputedAllModels))
+	for _, model := range precomputedAllModels {
 		id := strings.ToLower(fmt.Sprint(model["id"]))
 		if raw, err := json.Marshal(model); err == nil {
 			precomputedModelDetailJSON[id] = raw
+			precomputedModelDetailLen[id] = strconv.Itoa(len(raw))
 		}
+	}
+	if rawPretty, err := json.MarshalIndent(map[string]any{
+		"default_model": domain.DefaultGenerationModelID,
+		"models":        precomputedAllModels,
+	}, "", "  "); err == nil {
+		precomputedModelsPrettyText = string(rawPretty)
 	}
 }
 
-func writePrecomputedJSON(w http.ResponseWriter, status int, payload []byte) {
+func writePrecomputedJSON(w http.ResponseWriter, r *http.Request, status int, payload []byte, contentLength string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if contentLength != "" {
+		w.Header().Set("Content-Length", contentLength)
+	}
 	w.WriteHeader(status)
+	if r != nil && r.Method == http.MethodHead {
+		return
+	}
 	_, _ = w.Write(payload)
 }
 
 func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
-	writePrecomputedJSON(w, http.StatusOK, precomputedModelsJSON)
+	writePrecomputedJSON(w, r, http.StatusOK, precomputedModelsJSON, precomputedModelsLen)
 }
 
 func (s *Server) handleListModelAliases(w http.ResponseWriter, r *http.Request) {
-	writePrecomputedJSON(w, http.StatusOK, precomputedModelAliasesJSON)
+	writePrecomputedJSON(w, r, http.StatusOK, precomputedModelAliasesJSON, precomputedModelAliasesLen)
 }
 
 func (s *Server) handleGetModel(w http.ResponseWriter, r *http.Request) {
@@ -615,14 +636,14 @@ func (s *Server) handleGetModel(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusNotFound, fmt.Errorf("model %q not found", strings.TrimSpace(chi.URLParam(r, "modelID"))))
 		return
 	}
-	writePrecomputedJSON(w, http.StatusOK, payload)
+	writePrecomputedJSON(w, r, http.StatusOK, payload, precomputedModelDetailLen[modelID])
 }
 
 func flowMusicModels(includeAliases bool) []map[string]any {
 	if !includeAliases {
 		return precomputedBaseModels
 	}
-	return buildFlowMusicModels(true)
+	return precomputedAllModels
 }
 
 func buildFlowMusicModels(includeAliases bool) []map[string]any {
