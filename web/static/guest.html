@@ -78,6 +78,16 @@ svg.ic{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.75;st
 .tag.busy{background:var(--brand-soft);border-color:var(--brand-bd);color:var(--brand)}
 .tag.warn{background:var(--warn-bg);border-color:var(--warn-bd);color:var(--warn)}
 .tag.err{background:var(--err-bg);border-color:var(--err-bd);color:var(--err)}
+.config-banner{
+  display:flex;align-items:flex-start;justify-content:space-between;gap:12px;
+  padding:10px 12px;margin-bottom:14px;border-radius:var(--r-md);
+  border:1px solid var(--warn-bd);background:var(--warn-bg);color:var(--ink);
+}
+.config-banner-body{min-width:0;flex:1}
+.config-banner-title{font-size:12.5px;font-weight:600;color:var(--warn);line-height:1.4}
+.config-banner-sub{font-size:11.5px;color:var(--ink-2);margin-top:2px;line-height:1.45}
+.config-banner-meta{font-family:var(--mono);font-size:11px;color:var(--ink-3);margin-top:4px}
+.config-banner .btn{height:28px;padding:0 10px;font-size:12px;flex-shrink:0}
 .fld{margin-bottom:14px}
 .fld label{display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:600;color:var(--ink-2);margin-bottom:6px}
 .fld textarea{
@@ -172,6 +182,14 @@ svg.ic{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.75;st
         <span id="statusText" class="tag">准备就绪</span>
       </div>
       <div class="card-body">
+        <div id="configBanner" class="config-banner hidden" role="status" aria-live="polite" data-offline-fallback="true">
+          <div class="config-banner-body">
+            <div class="config-banner-title">服务端配置暂不可用，已加载内置默认模型</div>
+            <div class="config-banner-sub">连接服务后即可直接生成音乐。</div>
+            <div id="configBannerMeta" class="config-banner-meta hidden"></div>
+          </div>
+          <button id="retryConfigBtn" type="button" class="btn">重新连接</button>
+        </div>
         <div class="fld">
           <label>AI 作曲模型</label>
           <div id="modelGrid" class="model-grid"></div>
@@ -356,9 +374,18 @@ function renderHistory() {
 }
 
 async function loadConfig() {
+  const retryBtn = $('retryConfigBtn');
+  if (retryBtn) {
+    retryBtn.disabled = true;
+    retryBtn.textContent = '连接中...';
+  }
   try {
     const r = await fetch('/api/guest/config');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const ct = (r.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('json')) throw new Error('Invalid config response');
     const d = await r.json();
+    $('configBanner').classList.add('hidden');
     guestDisabled = !d.guest_trial_enabled;
     if (guestDisabled) {
       setStatus('游客模式未开启', 'warn');
@@ -367,6 +394,7 @@ async function loadConfig() {
       $('raw').textContent = '管理员尚未开启游客试用页，请登录管理后台开启或使用 /test 工作台。';
       return;
     }
+    setStatus('准备就绪', 'ok');
     $('generateBtn').disabled = busy;
     renderModels(d.models);
     if (d.max_daily_guest_uses > 0 || d.guest_global_daily_limit > 0) {
@@ -378,7 +406,25 @@ async function loadConfig() {
       $('globalRemainingDisplay').textContent = d.remaining_global_daily_uses ?? '-';
     }
   } catch (e) {
-    setStatus('配置加载失败', 'err');
+    guestDisabled = false;
+    renderModels();
+    setStatus('离线默认配置', 'warn');
+    $('configBanner').classList.remove('hidden');
+    const reason = e && e.message ? String(e.message).slice(0, 80) : '';
+    const meta = $('configBannerMeta');
+    if (meta) {
+      if (reason) {
+        meta.textContent = reason;
+        meta.classList.remove('hidden');
+      } else {
+        meta.classList.add('hidden');
+      }
+    }
+  } finally {
+    if (retryBtn) {
+      retryBtn.disabled = false;
+      retryBtn.textContent = '重新连接';
+    }
   }
 }
 
@@ -502,6 +548,7 @@ $('presetTags').innerHTML = presets.map((p) => `<button type="button" class="pre
   b.onclick = () => { $('promptInput').value = '一首' + b.textContent.slice(2) + '风格的歌曲，编曲层次丰富，副歌旋律抓耳'; };
 });
 $('clearPrompt').onclick = () => { $('promptInput').value = ''; $('promptInput').focus(); };
+$('retryConfigBtn').onclick = () => { loadConfig(); };
 $('generateBtn').onclick = generate;
 bindPlayer();
 drawViz();
