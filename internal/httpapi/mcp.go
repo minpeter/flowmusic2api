@@ -2093,10 +2093,10 @@ func mapStudioErrToMCP(err error, isMutation bool) map[string]any {
 			Fixable:   true,
 			RetryHint: "Increase max_credits or run with dry_run: true to inspect estimated credit cost.",
 		})
-	case errors.Is(err, svc.ErrInvalidInput), svc.IsModerationForbidden(err):
+	case errors.Is(err, svc.ErrInvalidInput), svc.IsModerationError(err):
 		return mcpToolErr(mcpErrOpts{
 			Code:      "VALIDATION_ERROR",
-			Message:   sanitizeUntrustedText(err.Error(), 200),
+			Message:   sanitizeUntrustedText(err.Error(), 240),
 			Retryable: false,
 			Fixable:   true,
 			RetryHint: "Adjust the prompt or parameters to satisfy FlowMusic constraints and retry.",
@@ -2108,6 +2108,24 @@ func mapStudioErrToMCP(err error, isMutation bool) map[string]any {
 			Retryable: false,
 			Fixable:   true,
 			RetryHint: "Verify the clip_id or call list_clips to inspect available resources.",
+		})
+	}
+	if streamErr, ok := svc.IsUpstreamStreamError(err); ok {
+		if streamErr.IsToolCallFailure() {
+			return mcpToolErr(mcpErrOpts{
+				Code:      "UPSTREAM_TOOL_FAILURE",
+				Message:   sanitizeUntrustedText(streamErr.Error(), 240),
+				Retryable: true,
+				Fixable:   true,
+				RetryHint: "Upstream FlowMusic direct tool execution failed. Prompts referencing specific artists, copyrighted works, or restricted phrasing commonly trigger this failure; rephrase using pure musical descriptors (genre, tempo, instruments, mood) and retry.",
+			})
+		}
+		return mcpToolErr(mcpErrOpts{
+			Code:      "UPSTREAM_UNAVAILABLE",
+			Message:   sanitizeUntrustedText(streamErr.Error(), 240),
+			Retryable: true,
+			Fixable:   false,
+			RetryHint: "Check service and account pool health with get_capabilities, then retry.",
 		})
 	}
 	if code, ok := svc.UpstreamStatusCode(err); ok {

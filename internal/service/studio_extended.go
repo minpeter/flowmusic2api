@@ -280,6 +280,9 @@ func (s *StudioService) RenderEditRecipe(ctx context.Context, nodes []map[string
 			output.ClipIDs = clipIDs
 		}
 		if len(output.ClipIDs) == 0 {
+			if detail := res.FailureDetail(); detail != "" {
+				return fmt.Errorf("audio__render_edit completed without clip_outputs (%s)", detail)
+			}
 			return fmt.Errorf("audio__render_edit completed without clip_outputs")
 		}
 		if s.db != nil {
@@ -384,8 +387,8 @@ func (s *StudioService) ModifyClip(ctx context.Context, clipID, prompt, title st
 			}
 		}
 		if len(output.ClipIDs) == 0 {
-			if msg := firstNonEmpty(getString(res.ReturnContent, "message"), getString(res.ReturnContent, "error")); msg != "" {
-				return fmt.Errorf("audio__modify_song did not produce a new clip (%s)", msg)
+			if detail := res.FailureDetail(); detail != "" {
+				return fmt.Errorf("audio__modify_song did not produce a new clip (%s)", detail)
 			}
 			return fmt.Errorf("audio__modify_song completed without clip_id")
 		}
@@ -579,6 +582,9 @@ func (s *StudioService) GenerateCoverImageAdvanced(ctx context.Context, prompt, 
 			imgURL = "https://media.flowmusic.app/assets/" + url.PathEscape(imageID) + ".jpg"
 		}
 		if imgURL == "" && imageID == "" {
+			if detail := res.FailureDetail(); detail != "" {
+				return fmt.Errorf("image__create_image did not return image_url or image_id (%s)", detail)
+			}
 			return fmt.Errorf("image__create_image did not return image_url or image_id")
 		}
 		out = CoverImageResult{

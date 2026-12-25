@@ -34,7 +34,35 @@ type ToolCallStreamResult struct {
 	LyricsID       string
 	Lyrics         string
 	ReturnContent  map[string]any
+	ReturnText     string
+	TextReply      string
+	StreamError    *UpstreamStreamError
 	RawEvents      []string
+}
+
+// FailureDetail returns the best available upstream error or diagnostic message
+// when a tool call finishes without its expected output IDs.
+func (r ToolCallStreamResult) FailureDetail() string {
+	if r.StreamError != nil {
+		return truncate(strings.TrimSpace(r.StreamError.Error()), 240)
+	}
+	if r.ReturnContent != nil {
+		if msg := strings.TrimSpace(firstNonEmpty(
+			getString(r.ReturnContent, "error"),
+			getString(r.ReturnContent, "detail"),
+			getString(r.ReturnContent, "message"),
+			getString(r.ReturnContent, "reason"),
+		)); msg != "" {
+			return truncate(msg, 240)
+		}
+	}
+	if msg := strings.TrimSpace(r.ReturnText); msg != "" {
+		return truncate(msg, 240)
+	}
+	if msg := strings.TrimSpace(r.TextReply); msg != "" {
+		return truncate(msg, 240)
+	}
+	return ""
 }
 
 // MonoStreamResult captures the result of a Mono conversation SSE run.
@@ -222,6 +250,9 @@ func (c *FlowMusicClient) StreamToolCallResult(
 				if strings.HasPrefix(trimmed, "{") {
 					_ = json.Unmarshal([]byte(trimmed), &m)
 				}
+				if m == nil && trimmed != "" && !strings.Contains(trimmed, "<ui-hidden>") {
+					out.ReturnText = firstNonEmpty(out.ReturnText, truncate(trimmed, 300))
+				}
 			}
 			if m == nil {
 				return
@@ -250,17 +281,31 @@ func (c *FlowMusicClient) StreamToolCallResult(
 			}
 		}
 		if part, ok := payload["part"].(map[string]any); ok {
-			if getString(part, "part_kind") == "tool-return" || ev.Status == "end" || ev.Status == "final" {
+			pk := getString(part, "part_kind")
+			if pk == "tool-return" || ev.Status == "end" || ev.Status == "final" {
 				if content, exists := part["content"]; exists && content != nil {
 					extractToolReturn(content)
+				}
+			} else if pk == "retry-prompt" {
+				if msg := strings.TrimSpace(scalarString(part["content"])); msg != "" {
+					out.ReturnText = firstNonEmpty(out.ReturnText, truncate(msg, 300))
 				}
 			}
 		}
 		if parts, ok := payload["parts"].([]any); ok {
 			for _, item := range parts {
-				if pm, ok := item.(map[string]any); ok && getString(pm, "part_kind") == "tool-return" {
+				pm, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				switch getString(pm, "part_kind") {
+				case "tool-return":
 					if content, exists := pm["content"]; exists && content != nil {
 						extractToolReturn(content)
+					}
+				case "retry-prompt":
+					if msg := strings.TrimSpace(scalarString(pm["content"])); msg != "" {
+						out.ReturnText = firstNonEmpty(out.ReturnText, truncate(msg, 300))
 					}
 				}
 			}
@@ -273,8 +318,16 @@ func (c *FlowMusicClient) StreamToolCallResult(
 		}
 	}, onEvent != nil)
 	out.RawEvents = streamRes.RawEvents
+	out.TextReply = streamRes.TextReply
+	out.StreamError = streamRes.StreamError
 	out.OperationIDs = uniqueStrings(append(out.OperationIDs, streamRes.OperationIDs...))
 	out.ClipIDs = uniqueStrings(append(out.ClipIDs, streamRes.ClipIDs...))
+	if err == nil && out.StreamError != nil &&
+		out.SongPlanID == "" && out.LyricsID == "" &&
+		len(out.ClipIDs) == 0 && len(out.OperationIDs) == 0 &&
+		len(out.ReturnContent) == 0 {
+		return out, out.StreamError
+	}
 	return out, err
 }
 
@@ -399,6 +452,10 @@ func (c *FlowMusicClient) StreamMonoConversation(
 	for scanner.Scan() {
 		line := scanner.Text()
 		resetIdle()
+		if strings.TrimSpace(line) == "" {
+			currentEvent = ""
+			continue
+		}
 		if strings.HasPrefix(line, "event:") {
 			currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 			continue
@@ -461,8 +518,7 @@ func (c *FlowMusicClient) StreamMonoConversation(
 				}
 			}
 		case "error":
-			msg := firstNonEmpty(findString(payloadMap, "message"), findString(payloadMap, "error"), data)
-			return result, fmt.Errorf("mono stream error: %s", truncate(msg, 300))
+			return result, parseUpstreamStreamError(payloadMap, data)
 		case "run_ended", "complete", "final":
 			result.Outcome = firstNonEmpty(findString(payloadMap, "outcome"), "completed")
 			return result, nil

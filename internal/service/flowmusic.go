@@ -49,6 +49,7 @@ type ConversationResult struct {
 	OperationIDs []string
 	HasTextReply bool
 	TextReply    string
+	StreamError  *UpstreamStreamError
 }
 
 type ConversationStreamEvent struct {
@@ -95,6 +96,82 @@ var (
 	ErrInvalidInput         = errors.New("invalid input")
 	ErrCreditBudgetExceeded = errors.New("credit budget exceeded")
 )
+
+// UpstreamStreamError represents a structured `event: error` frame emitted on a
+// FlowMusic SSE stream (e.g. `{"type":"tool_call_failure","message":"Error while streaming parts"}`).
+type UpstreamStreamError struct {
+	Type    string
+	Code    string
+	Message string
+	Raw     string
+}
+
+func (e *UpstreamStreamError) Error() string {
+	if e == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(e.Message)
+	if msg == "" {
+		msg = strings.TrimSpace(e.Raw)
+	}
+	if msg == "" {
+		msg = "unknown stream error"
+	}
+	kind := strings.TrimSpace(e.Type)
+	if kind == "" {
+		kind = strings.TrimSpace(e.Code)
+	}
+	if kind != "" {
+		return fmt.Sprintf("upstream stream error (%s): %s", kind, msg)
+	}
+	return fmt.Sprintf("upstream stream error: %s", msg)
+}
+
+func (e *UpstreamStreamError) IsToolCallFailure() bool {
+	if e == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(e.Type), "tool_call_failure") ||
+		strings.EqualFold(strings.TrimSpace(e.Code), "tool_call_failure")
+}
+
+func (e *UpstreamStreamError) IsModeration() bool {
+	if e == nil {
+		return false
+	}
+	return containsModerationMarker(e.Type + " " + e.Code + " " + e.Message + " " + e.Raw)
+}
+
+// IsUpstreamStreamError extracts a structured UpstreamStreamError from err.
+func IsUpstreamStreamError(err error) (*UpstreamStreamError, bool) {
+	var serr *UpstreamStreamError
+	if errors.As(err, &serr) && serr != nil {
+		return serr, true
+	}
+	return nil, false
+}
+
+func parseUpstreamStreamError(payload map[string]any, raw string) *UpstreamStreamError {
+	serr := &UpstreamStreamError{
+		Raw: truncate(strings.TrimSpace(raw), 300),
+	}
+	if payload != nil {
+		serr.Type = strings.TrimSpace(firstNonEmpty(getString(payload, "type"), findString(payload, "type")))
+		serr.Code = strings.TrimSpace(firstNonEmpty(getString(payload, "code"), getString(payload, "error_code")))
+		serr.Message = truncate(strings.TrimSpace(firstNonEmpty(
+			getString(payload, "message"),
+			getString(payload, "detail"),
+			getString(payload, "error"),
+			getString(payload, "reason"),
+			findString(payload, "message"),
+			findString(payload, "detail"),
+		)), 300)
+	}
+	if serr.Message == "" {
+		serr.Message = serr.Raw
+	}
+	return serr
+}
 
 // UpstreamStatusCode extracts the HTTP status code from a wrapped upstreamHTTPError.
 func UpstreamStatusCode(err error) (int, bool) {
@@ -897,6 +974,7 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 	var textBuf strings.Builder
 	var finalParts []string
 	var finalPartsLen int
+	var sawToolReturn bool
 	const maxTextReplyBytes = 32 * 1024
 	appendReplyText := func(chunk string) {
 		if chunk == "" || textBuf.Len() >= maxTextReplyBytes {
@@ -947,6 +1025,10 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 	for scanner.Scan() {
 		line := scanner.Text()
 		resetIdleTimer()
+		if strings.TrimSpace(line) == "" {
+			currentEvent = ""
+			continue
+		}
 		if strings.HasPrefix(line, "event:") {
 			currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 			continue
@@ -988,7 +1070,28 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 		if json.Unmarshal([]byte(data), &parsed) == nil {
 			collectIDsFromValue(parsed, &result)
 			if payloadMap, ok := parsed.(map[string]any); ok {
+				if currentEvent == "error" {
+					result.StreamError = parseUpstreamStreamError(payloadMap, data)
+					if onEvent != nil {
+						onEvent(ConversationStreamEvent{
+							Event:       currentEvent,
+							Data:        data,
+							TextContent: result.StreamError.Message,
+						})
+					}
+					continue
+				}
 				event := parseConversationStreamEventFromMap(currentEvent, data, payloadMap)
+				if event.PartKind == "tool-return" {
+					sawToolReturn = true
+				} else if parts, ok := payloadMap["parts"].([]any); ok {
+					for _, item := range parts {
+						if pm, ok := item.(map[string]any); ok && getString(pm, "part_kind") == "tool-return" {
+							sawToolReturn = true
+							break
+						}
+					}
+				}
 				if event.PartKind == "text" {
 					if rawDelta, _ := payloadMap["delta"].(string); rawDelta != "" && !strings.Contains(rawDelta, "<ui-hidden>") {
 						result.HasTextReply = true
@@ -1008,16 +1111,26 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 					event.ClipIDs = append([]string(nil), result.ClipIDs[beforeClips:]...)
 					onEvent(event)
 				}
-			} else if onEvent != nil {
-				onEvent(ConversationStreamEvent{
-					Event:        currentEvent,
-					Data:         data,
-					OperationIDs: append([]string(nil), result.OperationIDs[beforeOps:]...),
-					ClipIDs:      append([]string(nil), result.ClipIDs[beforeClips:]...),
-				})
+			} else {
+				if currentEvent == "error" {
+					result.StreamError = parseUpstreamStreamError(nil, data)
+				}
+				if onEvent != nil {
+					onEvent(ConversationStreamEvent{
+						Event:        currentEvent,
+						Data:         data,
+						OperationIDs: append([]string(nil), result.OperationIDs[beforeOps:]...),
+						ClipIDs:      append([]string(nil), result.ClipIDs[beforeClips:]...),
+					})
+				}
 			}
-		} else if onEvent != nil {
-			onEvent(ConversationStreamEvent{Event: currentEvent, Data: data})
+		} else {
+			if currentEvent == "error" {
+				result.StreamError = parseUpstreamStreamError(nil, data)
+			}
+			if onEvent != nil {
+				onEvent(ConversationStreamEvent{Event: currentEvent, Data: data})
+			}
 		}
 		if currentEvent == "final" {
 			break
@@ -1035,6 +1148,9 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 			return result, fmt.Errorf("stream messages idle timeout after %s", idleTimeout)
 		}
 		return result, err
+	}
+	if result.StreamError != nil && len(result.ClipIDs) == 0 && len(result.OperationIDs) == 0 && !sawToolReturn {
+		return result, result.StreamError
 	}
 	return result, nil
 }

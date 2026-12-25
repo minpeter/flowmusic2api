@@ -805,6 +805,27 @@ func isUnauthorizedFailure(err error) bool {
 	return strings.Contains(text, "http 401") || strings.Contains(text, "unauthorized")
 }
 
+func containsModerationMarker(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"flagged by moderation",
+		"moderation",
+		"cannot be used",
+		"content_policy",
+		"policy violation",
+		"inappropriate",
+		"unsafe content",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsModerationForbidden reports whether an upstream HTTP 403 is a FlowMusic
 // content/text moderation rejection rather than an account/WAF/Cloudflare block.
 // Such rejections must NOT put healthy accounts into a 30s cooldown or fail over.
@@ -820,19 +841,17 @@ func IsModerationForbidden(err error) bool {
 	if !strings.HasPrefix(body, "{") {
 		return false
 	}
-	lower := strings.ToLower(body)
-	for _, marker := range []string{
-		"flagged by moderation",
-		"moderation",
-		"cannot be used",
-		"content_policy",
-		"policy violation",
-		"inappropriate",
-		"unsafe content",
-	} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
+	return containsModerationMarker(body)
+}
+
+// IsModerationError reports whether err represents a content/moderation rejection,
+// either via an upstream HTTP 403 moderation payload or an SSE error frame.
+func IsModerationError(err error) bool {
+	if IsModerationForbidden(err) {
+		return true
+	}
+	if serr, ok := IsUpstreamStreamError(err); ok && serr.IsModeration() {
+		return true
 	}
 	return false
 }
@@ -867,6 +886,9 @@ func isInsufficientCreditsFailure(err error) bool {
 func isTransientUpstreamFailure(err error) bool {
 	if err == nil {
 		return false
+	}
+	if _, ok := IsUpstreamStreamError(err); ok {
+		return true
 	}
 	var upstreamErr *upstreamHTTPError
 	if errors.As(err, &upstreamErr) {
@@ -913,7 +935,10 @@ func isAuthOrRateLimitFailure(err error) bool {
 }
 
 func isNonRetryableAccountFailure(err error) bool {
-	if isAuthOrRateLimitFailure(err) || isInsufficientCreditsFailure(err) {
+	if isAuthOrRateLimitFailure(err) || isInsufficientCreditsFailure(err) || IsModerationError(err) {
+		return true
+	}
+	if _, ok := IsUpstreamStreamError(err); ok {
 		return true
 	}
 	return false
@@ -959,6 +984,14 @@ func (s *GenerationService) failLog(ctx context.Context, logID, accountID int64,
 	} else if errors.Is(err, context.DeadlineExceeded) {
 		statusCode = 504
 		statusText = "timeout"
+	} else if errors.Is(err, ErrInvalidInput) || IsModerationError(err) {
+		statusCode = 400
+	} else if errors.Is(err, ErrCreditBudgetExceeded) {
+		statusCode = 402
+	} else if code, ok := UpstreamStatusCode(err); ok {
+		statusCode = code
+	} else if _, ok := IsUpstreamStreamError(err); ok {
+		statusCode = 502
 	}
 	writeCtx := ctx
 	var cancel context.CancelFunc

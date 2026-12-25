@@ -509,6 +509,9 @@ func (s *StudioService) WriteSongPlan(ctx context.Context, req StudioSongPlanReq
 			convID = planRes.ConversationID
 		}
 		if planRes.SongPlanID == "" {
+			if detail := planRes.FailureDetail(); detail != "" {
+				return fmt.Errorf("lyria__write_song_plan did not return song_plan_id (%s)", detail)
+			}
 			return fmt.Errorf("lyria__write_song_plan did not return song_plan_id")
 		}
 		out = StudioSongPlanResult{
@@ -757,8 +760,14 @@ func (s *StudioService) finishStudioRequestLog(ctx context.Context, logID int64,
 		} else if errors.Is(err, context.DeadlineExceeded) {
 			statusCode = 504
 			statusText = "timeout"
+		} else if errors.Is(err, ErrInvalidInput) || IsModerationError(err) {
+			statusCode = 400
+		} else if errors.Is(err, ErrCreditBudgetExceeded) {
+			statusCode = 402
 		} else if code, ok := UpstreamStatusCode(err); ok {
 			statusCode = code
+		} else if _, ok := IsUpstreamStreamError(err); ok {
+			statusCode = 502
 		}
 		_ = s.db.UpdateRequestLog(writeCtx, logID, domain.RequestLog{
 			AccountID:       accPtr,
@@ -831,6 +840,7 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 		}
 
 		userIntent := buildDirectUserIntent(req)
+		var lastToolRes ToolCallStreamResult
 		if isLyria4 {
 			songPlanID := strings.TrimSpace(req.SongPlanID)
 			var planRes ToolCallStreamResult
@@ -878,6 +888,9 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 				}
 				songPlanID = strings.TrimSpace(planRes.SongPlanID)
 				if songPlanID == "" {
+					if detail := planRes.FailureDetail(); detail != "" {
+						return fmt.Errorf("lyria__write_song_plan did not return song_plan_id (%s)", detail)
+					}
 					return fmt.Errorf("lyria__write_song_plan did not return song_plan_id")
 				}
 			}
@@ -922,6 +935,7 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 				stopIfCanceled(err)
 				return err
 			}
+			lastToolRes = genRes
 			output.ConversationID = activeConvID
 			output.RawEvents = append(planRes.RawEvents, genRes.RawEvents...)
 			output.OperationIDs = uniqueStrings(append(planRes.OperationIDs, genRes.OperationIDs...))
@@ -988,6 +1002,7 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 				stopIfCanceled(err)
 				return err
 			}
+			lastToolRes = genRes
 			output.ConversationID = activeConvID
 			output.RawEvents = genRes.RawEvents
 			output.OperationIDs = genRes.OperationIDs
@@ -1006,6 +1021,9 @@ func (s *StudioService) generateDirectToolCall(ctx context.Context, req StudioGe
 			output.ClipIDs = clipIDs
 		}
 		if len(output.ClipIDs) == 0 {
+			if detail := lastToolRes.FailureDetail(); detail != "" {
+				return fmt.Errorf("direct tool-call completed without clip_ids (%s)", detail)
+			}
 			return fmt.Errorf("direct tool-call completed without clip_ids")
 		}
 		if s.db != nil {
@@ -1875,6 +1893,9 @@ func (s *StudioService) applyAudioEffect(ctx context.Context, sourceClipID strin
 			output.ClipIDs = clipIDs
 		}
 		if len(output.ClipIDs) == 0 {
+			if detail := res.FailureDetail(); detail != "" {
+				return fmt.Errorf("audio__apply_effect completed without result_clip_id (%s)", detail)
+			}
 			return fmt.Errorf("audio__apply_effect completed without result_clip_id")
 		}
 		if s.db != nil {
@@ -2028,6 +2049,9 @@ func (s *StudioService) EditLyrics(ctx context.Context, lyrics, prompt string) (
 			convID = regRes.ConversationID
 		}
 		if regRes.LyricsID == "" {
+			if detail := regRes.FailureDetail(); detail != "" {
+				return fmt.Errorf("lyrics__register did not return lyrics_id (%s)", detail)
+			}
 			return fmt.Errorf("lyrics__register did not return lyrics_id")
 		}
 		_, editJobID, err := s.client.SendToolCall(ctx, *account, convID, "lyrics__edit", map[string]any{
