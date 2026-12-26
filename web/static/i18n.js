@@ -70,8 +70,12 @@
     '响应详情': ['Response Details', '응답 상세'],
     'AI 音乐生成': ['AI Music Generation', 'AI 음악 생성'],
     'Lyria 4 最新旗舰模型（最高 5 分钟）': ['Lyria 4 flagship model (up to 5 min)', 'Lyria 4 최신 플래그십 모델 (최대 5분)'],
+    'Lyria 4 最新旗舰模型（48kHz，最高 5 分钟）': ['Lyria 4 flagship model (48kHz, up to 5 min)', 'Lyria 4 최신 플래그십 모델 (48kHz, 최대 5분)'],
     'Lyria 4 快速编排模式': ['Lyria 4 fast arrangement mode', 'Lyria 4 고속 편곡 모드'],
+    'Lyria 4 快速编排模式（producer:fast）': ['Lyria 4 fast arrangement mode (producer:fast)', 'Lyria 4 고속 편곡 모드 (producer:fast)'],
     'Lyria 3.5 经典旗舰模型': ['Lyria 3.5 classic flagship model', 'Lyria 3.5 클래식 플래그십 모델'],
+    'Lyria 3.5 经典旗舰模型（48kHz，最高 4 分钟）': ['Lyria 3.5 classic flagship model (48kHz, up to 4 min)', 'Lyria 3.5 클래식 플래그십 모델 (48kHz, 최대 4분)'],
+    'Lyria 3.5 快速编排模式（producer:fast）': ['Lyria 3.5 fast arrangement mode (producer:fast)', 'Lyria 3.5 고속 편곡 모드 (producer:fast)'],
     'Lyria 3 Pro 深度作曲': ['Lyria 3 Pro deep composition', 'Lyria 3 Pro 심층 작곡'],
     '90年代城市流行': ['90s City Pop', '90년대 시티팝'],
     '深夜爵士微醺': ['Late-Night Jazz', '심야 재즈'],
@@ -87,6 +91,17 @@
       '관리자가 게스트 체험 페이지를 활성화하지 않았습니다. 관리 콘솔에 로그인해 켜거나 /test 스튜디오를 이용하세요.',
     ],
     '配置加载失败': ['Failed to load config', '설정 로드 실패'],
+    '离线默认配置': ['Offline defaults', '오프라인 기본 설정'],
+    '服务端配置暂不可用，已加载内置默认模型': [
+      'Server config unavailable — built-in default models loaded',
+      '서버 설정을 불러올 수 없어 기본 모델을 불러왔습니다',
+    ],
+    '连接服务后即可直接生成音乐。': [
+      'Reconnect when the server is ready to generate tracks.',
+      '서버가 연결되면 바로 음악을 생성할 수 있습니다.',
+    ],
+    '重新连接': ['Retry', '다시 시도'],
+    '连接中...': ['Retrying...', '재연결 중...'],
     '请先输入音乐描述': ['Please enter a music prompt first', '먼저 음악 설명을 입력하세요'],
     '正在提交生成请求...': ['Submitting generation request...', '생성 요청을 전송하는 중...'],
     '生成中': ['Generating', '생성 중'],
@@ -1953,6 +1968,20 @@
         background: rgba(45,212,191,.10);
         border-color: rgba(45,212,191,.28);
         color: #5EEAD4;
+      }
+      html[data-theme="dark"] .config-banner {
+        background: rgba(245,158,11,.10);
+        border-color: rgba(251,191,36,.28);
+        color: #F4F4F6;
+      }
+      html[data-theme="dark"] .config-banner-title {
+        color: #FCD34D;
+      }
+      html[data-theme="dark"] .config-banner-sub {
+        color: #A1A1AA;
+      }
+      html[data-theme="dark"] .config-banner-meta {
+        color: #71717A;
       }
     `;
     document.head.appendChild(style);
