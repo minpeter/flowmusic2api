@@ -52,6 +52,7 @@ func newStudioTestServer(t *testing.T, upstreamURL string) (*Server, *store.Stor
 		EnableVideo:              true,
 		EnableAccountSettingsAPI: true,
 		EnableRealtimeWS:         true,
+		AllowLoopbackMedia:       true,
 	}
 	db, err := store.New(ctx, cfg)
 	if err != nil {

@@ -53,6 +53,7 @@ func newHTTPTestRig(t *testing.T, mutate ...func(*config.Config)) *httpTestRig {
 		TokenRefreshInterval:   time.Hour,
 		TokenRefreshLead:       time.Minute,
 		StoragePresignDuration: time.Hour,
+		AllowLoopbackMedia:     true,
 	}
 	for _, fn := range mutate {
 		fn(&cfg)
@@ -290,9 +291,10 @@ func TestAdminAuthAndTokenCRUD(t *testing.T) {
 		t.Fatalf("GET /api/tokens leaked sensitive fields: %+v", tokens[0])
 	}
 
-	detailResp := doJSONRequest(t, http.MethodGet, ts.URL+"/api/tokens/1", login.Token, nil)
-	if detailResp.Code != http.StatusOK {
-		t.Fatalf("GET /api/tokens/1 status = %d, body = %s", detailResp.Code, detailResp.Body.String())
+	// Bare GET /api/tokens/1 must redact secrets by default.
+	redactedDetailResp := doJSONRequest(t, http.MethodGet, ts.URL+"/api/tokens/1", login.Token, nil)
+	if redactedDetailResp.Code != http.StatusOK {
+		t.Fatalf("GET /api/tokens/1 status = %d, body = %s", redactedDetailResp.Code, redactedDetailResp.Body.String())
 	}
 	var detail struct {
 		Success bool `json:"success"`
@@ -302,14 +304,35 @@ func TestAdminAuthAndTokenCRUD(t *testing.T) {
 			FlowBearer string `json:"flow_bearer"`
 		} `json:"token"`
 	}
+	decodeResponse(t, redactedDetailResp, &detail)
+	if !detail.Success || detail.Token.ST != "" || detail.Token.AT != "" || detail.Token.FlowBearer != "" {
+		t.Fatalf("bare GET /api/tokens/1 leaked sensitive fields: %+v", detail)
+	}
+
+	// Explicit X-Confirm-Secret-Export: 1 returns raw secrets for edit modal.
+	detailResp := doJSONRequestWithHeaders(t, http.MethodGet, ts.URL+"/api/tokens/1", login.Token, map[string]string{
+		"X-Confirm-Secret-Export": "1",
+	}, nil)
+	if detailResp.Code != http.StatusOK {
+		t.Fatalf("GET /api/tokens/1 with confirm header status = %d, body = %s", detailResp.Code, detailResp.Body.String())
+	}
+	detail = struct {
+		Success bool `json:"success"`
+		Token   struct {
+			ST         string `json:"st"`
+			AT         string `json:"at"`
+			FlowBearer string `json:"flow_bearer"`
+		} `json:"token"`
+	}{}
 	decodeResponse(t, detailResp, &detail)
 	if !detail.Success || detail.Token.ST != "refresh-token" || detail.Token.AT != "flow-bearer" || detail.Token.FlowBearer != "flow-bearer" {
 		t.Fatalf("unexpected token detail response: %+v", detail)
 	}
 
-	exportResp := doJSONRequest(t, http.MethodGet, ts.URL+"/api/tokens/export", login.Token, nil)
-	if exportResp.Code != http.StatusOK {
-		t.Fatalf("GET /api/tokens/export status = %d, body = %s", exportResp.Code, exportResp.Body.String())
+	// Bare GET /api/tokens/export must redact secrets by default.
+	redactedExportResp := doJSONRequest(t, http.MethodGet, ts.URL+"/api/tokens/export", login.Token, nil)
+	if redactedExportResp.Code != http.StatusOK {
+		t.Fatalf("GET /api/tokens/export status = %d, body = %s", redactedExportResp.Code, redactedExportResp.Body.String())
 	}
 	var exported struct {
 		Success bool `json:"success"`
@@ -318,6 +341,19 @@ func TestAdminAuthAndTokenCRUD(t *testing.T) {
 			AT string `json:"at"`
 		} `json:"tokens"`
 	}
+	decodeResponse(t, redactedExportResp, &exported)
+	if !exported.Success || len(exported.Tokens) != 1 || exported.Tokens[0].ST != "" || exported.Tokens[0].AT != "" {
+		t.Fatalf("bare GET /api/tokens/export leaked sensitive fields: %+v", exported)
+	}
+
+	// Explicit ?include_secrets=true + X-Confirm-Secret-Export: 1 exports raw secrets.
+	exportResp := doJSONRequestWithHeaders(t, http.MethodGet, ts.URL+"/api/tokens/export?include_secrets=true", login.Token, map[string]string{
+		"X-Confirm-Secret-Export": "1",
+	}, nil)
+	if exportResp.Code != http.StatusOK {
+		t.Fatalf("GET /api/tokens/export?include_secrets=true status = %d, body = %s", exportResp.Code, exportResp.Body.String())
+	}
+	exported.Tokens = nil
 	decodeResponse(t, exportResp, &exported)
 	if !exported.Success || len(exported.Tokens) != 1 || exported.Tokens[0].ST != "refresh-token" || exported.Tokens[0].AT != "flow-bearer" {
 		t.Fatalf("unexpected token export response: %+v", exported)
@@ -2220,7 +2256,7 @@ func TestImportTokensMapsRefreshAndBearerAliases(t *testing.T) {
 		t.Fatalf("unexpected second import counts: %+v", importResult)
 	}
 
-	listResp := doJSONRequest(t, http.MethodGet, ts.URL+"/api/tokens/export", login.Token, nil)
+	listResp := doJSONRequestWithHeaders(t, http.MethodGet, ts.URL+"/api/tokens/export?include_secrets=true", login.Token, map[string]string{"X-Confirm-Secret-Export": "1"}, nil)
 	var tokens []struct {
 		Email              string `json:"email"`
 		ST                 string `json:"st"`
@@ -2314,7 +2350,7 @@ func TestImportTokensAcceptsArrayPayloadAndRejectsBadTypes(t *testing.T) {
 	if importResult.Added != 1 || importResult.Updated != 0 {
 		t.Fatalf("unexpected array import counts: %+v", importResult)
 	}
-	exportResp := doJSONRequest(t, http.MethodGet, ts.URL+"/api/tokens/export", login.Token, nil)
+	exportResp := doJSONRequestWithHeaders(t, http.MethodGet, ts.URL+"/api/tokens/export?include_secrets=true", login.Token, map[string]string{"X-Confirm-Secret-Export": "1"}, nil)
 	var exported struct {
 		Tokens []struct {
 			Email        string `json:"email"`
@@ -2365,7 +2401,7 @@ func TestImportSupabaseSessionDoesNotStoreSupabaseAccessTokenAsFlowBearer(t *tes
 		t.Fatalf("POST /api/tokens/import status = %d, body = %s", importResp.Code, importResp.Body.String())
 	}
 
-	exportResp := doJSONRequest(t, http.MethodGet, ts.URL+"/api/tokens/export", login.Token, nil)
+	exportResp := doJSONRequestWithHeaders(t, http.MethodGet, ts.URL+"/api/tokens/export?include_secrets=true", login.Token, map[string]string{"X-Confirm-Secret-Export": "1"}, nil)
 	var exported struct {
 		Tokens []struct {
 			Email                string `json:"email"`
@@ -2602,7 +2638,7 @@ type exportedTokenView struct {
 
 func exportedTokenByEmail(t *testing.T, baseURL, bearer, email string) exportedTokenView {
 	t.Helper()
-	exportResp := doJSONRequest(t, http.MethodGet, baseURL+"/api/tokens/export", bearer, nil)
+	exportResp := doJSONRequestWithHeaders(t, http.MethodGet, baseURL+"/api/tokens/export?include_secrets=true", bearer, map[string]string{"X-Confirm-Secret-Export": "1"}, nil)
 	if exportResp.Code != http.StatusOK {
 		t.Fatalf("GET /api/tokens/export status = %d, body = %s", exportResp.Code, exportResp.Body.String())
 	}
@@ -2626,6 +2662,11 @@ type testHTTPResponse struct {
 
 func doJSONRequest(t *testing.T, method, url, bearer string, body any) *testHTTPResponse {
 	t.Helper()
+	return doJSONRequestWithHeaders(t, method, url, bearer, nil, body)
+}
+
+func doJSONRequestWithHeaders(t *testing.T, method, url, bearer string, headers map[string]string, body any) *testHTTPResponse {
+	t.Helper()
 	var reader *bytes.Reader
 	if body == nil {
 		reader = bytes.NewReader(nil)
@@ -2645,6 +2686,9 @@ func doJSONRequest(t *testing.T, method, url, bearer string, body any) *testHTTP
 	}
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
