@@ -3021,6 +3021,7 @@ func TestGenerateSoftFailsOptionalWavCache404(t *testing.T) {
 	flow := NewFlowMusicClient(cfg)
 	accounts := NewAccountService(cfg, db, flow)
 	cache := storage.NewCache(cfg, db, NewHTTPClient(cfg, ""))
+	cache.AllowLoopbackForTesting()
 	generation := NewGenerationService(cfg, db, accounts, flow, cache)
 
 	var sawWavFallback bool
@@ -3612,6 +3613,7 @@ func TestGenerationReleasesAccountLeaseBeforeSlowMediaCachingAndCachesParallel(t
 	flowClient := NewFlowMusicClient(cfg)
 	accountSvc := NewAccountService(cfg, db, flowClient)
 	cache := storage.NewCache(cfg, db, mediaServer.Client())
+	cache.AllowLoopbackForTesting()
 	t.Cleanup(cache.CloseIdleConnections)
 	genSvc := NewGenerationService(cfg, db, accountSvc, flowClient, cache)
 

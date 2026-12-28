@@ -78,10 +78,11 @@ func TestStreamMessagesModerationErrorAndEventReset(t *testing.T) {
 		}
 	})
 
-	t.Run("error_event_followed_by_valid_result_keeps_result_and_resets_event", func(t *testing.T) {
+	t.Run("error_event_followed_by_valid_result_fails_closed_while_preserving_partial_result", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
-			// Blank line after event: error must reset currentEvent so the next untyped data frame parses normally.
+			// Blank line after event: error must reset currentEvent so the next untyped data frame parses normally,
+			// while still failing closed with the recorded UpstreamStreamError.
 			_, _ = fmt.Fprint(w,
 				"event: error\ndata: {\"type\": \"transient_notice\", \"message\": \"retrying\"}\n\n"+
 					"data: {\"part\":{\"part_kind\":\"tool-return\",\"tool_name\":\"lyria__generate_song\",\"content\":{\"clip_id\":\"clip-recovered-1\"}}}\n\n"+
@@ -92,8 +93,11 @@ func TestStreamMessagesModerationErrorAndEventReset(t *testing.T) {
 
 		client := NewFlowMusicClient(config.Config{FlowMusicBaseURL: srv.URL, UpstreamTimeout: 5 * time.Second})
 		res, err := client.StreamToolCallResult(context.Background(), domain.Account{ID: 1}, "job-rec", nil)
-		if err != nil {
-			t.Fatalf("expected recovered clip to succeed, got err=%v", err)
+		if err == nil {
+			t.Fatalf("expected fail-closed UpstreamStreamError even with partial clip, got nil")
+		}
+		if _, ok := IsUpstreamStreamError(err); !ok {
+			t.Fatalf("expected IsUpstreamStreamError=true, got %T: %v", err, err)
 		}
 		if len(res.ClipIDs) != 1 || res.ClipIDs[0] != "clip-recovered-1" {
 			t.Fatalf("ClipIDs = %v, want [clip-recovered-1]", res.ClipIDs)

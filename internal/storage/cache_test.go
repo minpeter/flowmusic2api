@@ -57,6 +57,7 @@ func TestCacheURLLocalStorage(t *testing.T) {
 	}
 
 	cache := NewCache(cfg, db, media.Client())
+	cache.AllowLoopbackForTesting()
 	ref, err := cache.CacheURL(ctx, media.URL+"/song.mp3")
 	if err != nil {
 		t.Fatalf("CacheURL() error = %v", err)
@@ -149,6 +150,7 @@ func TestCacheURLS3CompatibleStorage(t *testing.T) {
 	}
 
 	cache := NewCache(cfg, db, media.Client())
+	cache.AllowLoopbackForTesting()
 	ref, err := cache.CacheURL(ctx, media.URL+"/song.mp3")
 	if err != nil {
 		t.Fatalf("CacheURL() error = %v", err)
@@ -224,6 +226,7 @@ func TestCacheURLR2StorageReturnsPresignedURLWithoutPublicBase(t *testing.T) {
 	}
 
 	cache := NewCache(cfg, db, media.Client())
+	cache.AllowLoopbackForTesting()
 	ref, err := cache.CacheURL(ctx, media.URL+"/song.mp3")
 	if err != nil {
 		t.Fatalf("CacheURL() error = %v", err)
@@ -569,6 +572,7 @@ func TestCacheURLSingleflightDeduplicatesConcurrentDownloads(t *testing.T) {
 	}
 
 	cache := NewCache(cfg, db, media.Client())
+	cache.AllowLoopbackForTesting()
 	t.Cleanup(cache.CloseIdleConnections)
 
 	const workers = 8
