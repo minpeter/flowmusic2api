@@ -29,9 +29,12 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Vet
+        run: go vet ./...
+
       - name: Test
         # Integration tests self-skip without live env vars / DSN.
-        run: go test ./...
+        run: go test -race -count=1 ./...
 
   lint:
     name: Lint & PR Review

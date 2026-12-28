@@ -11,12 +11,14 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"flowmusic2api/internal/config"
@@ -49,25 +51,64 @@ type Cache struct {
 	s3Mu      sync.RWMutex
 	s3Clients map[s3ClientKey]*minio.Client
 
+	allowLoopback atomic.Bool
+
 	sf singleflight.Group
 }
 
 const maxCacheBytes int64 = 1024 * 1024 * 1024
 const cacheHealthcheckContent = "flowmusic2api cache healthcheck\n"
 
-func NewCache(cfg config.Config, db *store.Store, httpClient *http.Client) *Cache {
-	if httpClient != nil && httpClient.CheckRedirect == nil {
-		cloned := *httpClient
-		cloned.CheckRedirect = mediaCheckRedirect
-		httpClient = &cloned
+// AllowLoopbackForTesting opts this Cache instance into allowing loopback URLs
+// and dials (e.g. httptest.NewServer on 127.0.0.1). Production code must never
+// call this method.
+func (c *Cache) AllowLoopbackForTesting() {
+	if c != nil {
+		c.allowLoopback.Store(true)
 	}
-	return &Cache{
+}
+
+func NewCache(cfg config.Config, db *store.Store, httpClient *http.Client) *Cache {
+	c := &Cache{
 		cfg:          cfg,
 		store:        db,
-		httpClient:   httpClient,
 		proxyClients: make(map[string]*http.Client),
 		s3Clients:    make(map[s3ClientKey]*minio.Client),
 	}
+	c.allowLoopback.Store(cfg.AllowLoopbackMedia)
+	if httpClient != nil {
+		cloned := *httpClient
+		// Never enforce a whole-body http.Client.Timeout on media caching; large
+		// downloads rely on ResponseHeaderTimeout + bounded idle read timeout.
+		cloned.Timeout = 0
+		cloned.CheckRedirect = c.mediaCheckRedirect
+		if tr, ok := cloned.Transport.(*http.Transport); ok && tr != nil {
+			trClone := tr.Clone()
+			if trClone.ResponseHeaderTimeout == 0 && cfg.UpstreamTimeout > 0 {
+				trClone.ResponseHeaderTimeout = cfg.UpstreamTimeout
+			}
+			if trClone.Proxy == nil {
+				trClone.DialContext = c.safeDialContext()
+			}
+			cloned.Transport = trClone
+		} else if cloned.Transport == nil {
+			cloned.Transport = &http.Transport{
+				DialContext:           c.safeDialContext(),
+				ForceAttemptHTTP2:     true,
+				MaxIdleConns:          256,
+				MaxIdleConnsPerHost:   128,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
+				TLSClientConfig: &tls.Config{
+					InsecureSkipVerify: cfg.TLSInsecureSkipVerify,
+				},
+				ResponseHeaderTimeout: cfg.UpstreamTimeout,
+			}
+		}
+		c.httpClient = &cloned
+	}
+	return c
 }
 
 type cacheErrorRoundTripper struct {
@@ -144,7 +185,7 @@ func (c *Cache) getMediaHTTPClient(proxyURL string) (*http.Client, error) {
 	if client, ok := c.proxyClients[proxyURL]; ok {
 		return client, nil
 	}
-	client := newHTTPClient(c.cfg, parsed)
+	client := c.newCacheHTTPClient(parsed)
 	c.proxyClients[proxyURL] = client
 	return client, nil
 }
@@ -182,13 +223,9 @@ func (c *Cache) CacheURLWithProxy(ctx context.Context, sourceURL, accountProxyUR
 	proxyURL := c.resolveMediaProxyURL(ctx, accountProxyURL)
 	sfKey := sourceURL + "|" + proxyURL + "|" + cacheCfg.StorageMode + "|" + cacheCfg.S3Endpoint + "|" + cacheCfg.S3Bucket + "|" + cacheCfg.S3Prefix + "|" + cacheCfg.BaseURL
 	ch := c.sf.DoChan(sfKey, func() (any, error) {
-		opTimeout := c.cfg.UpstreamTimeout
-		if opTimeout <= 0 {
-			opTimeout = 2 * time.Minute
-		}
-		opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), opTimeout)
+		opCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		defer cancel()
-		return c.cacheURLDirect(opCtx, cacheCfg, sourceURL, proxyURL)
+		return c.cacheURLDirect(opCtx, cancel, cacheCfg, sourceURL, proxyURL)
 	})
 	select {
 	case <-ctx.Done():
@@ -198,6 +235,53 @@ func (c *Cache) CacheURLWithProxy(ctx context.Context, sourceURL, accountProxyUR
 			return ref, res.Err
 		}
 		return res.Val.(domain.MediaRef), nil
+	}
+}
+
+func (c *Cache) mediaIdleReadTimeout() time.Duration {
+	if c.cfg.StreamIdleTimeout > 0 {
+		return c.cfg.StreamIdleTimeout
+	}
+	if c.cfg.UpstreamTimeout > 0 {
+		return c.cfg.UpstreamTimeout
+	}
+	return 90 * time.Second
+}
+
+type idleTimeoutReader struct {
+	r        io.Reader
+	timeout  time.Duration
+	timer    *time.Timer
+	timedOut atomic.Bool
+}
+
+func newIdleTimeoutReader(r io.Reader, timeout time.Duration, onTimeout func()) *idleTimeoutReader {
+	ir := &idleTimeoutReader{r: r, timeout: timeout}
+	if timeout > 0 && onTimeout != nil {
+		ir.timer = time.AfterFunc(timeout, func() {
+			ir.timedOut.Store(true)
+			onTimeout()
+		})
+	}
+	return ir
+}
+
+func (ir *idleTimeoutReader) Read(p []byte) (int, error) {
+	n, err := ir.r.Read(p)
+	if n > 0 && ir.timer != nil {
+		if !ir.timedOut.Load() {
+			ir.timer.Reset(ir.timeout)
+		}
+	}
+	if err != nil && ir.timedOut.Load() {
+		return n, fmt.Errorf("media download idle timeout after %s: %w", ir.timeout, err)
+	}
+	return n, err
+}
+
+func (ir *idleTimeoutReader) Stop() {
+	if ir.timer != nil {
+		ir.timer.Stop()
 	}
 }
 
@@ -221,10 +305,13 @@ func (c *Cache) resolveMediaProxyURL(ctx context.Context, accountProxyURL string
 	return strings.TrimSpace(c.cfg.DefaultProxyURL)
 }
 
-func (c *Cache) cacheURLDirect(ctx context.Context, cacheCfg *domain.CacheConfig, sourceURL, proxyURL string) (domain.MediaRef, error) {
+func (c *Cache) cacheURLDirect(ctx context.Context, cancel context.CancelFunc, cacheCfg *domain.CacheConfig, sourceURL, proxyURL string) (domain.MediaRef, error) {
 	ref := domain.MediaRef{OriginalURL: sourceURL, URL: sourceURL}
 	client, err := c.getMediaHTTPClient(proxyURL)
 	if err != nil {
+		return ref, err
+	}
+	if _, err := validateMediaURL(sourceURL, c.allowLoopback.Load()); err != nil {
 		return ref, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
@@ -259,7 +346,10 @@ func (c *Cache) cacheURLDirect(ctx context.Context, cacheCfg *domain.CacheConfig
 		return tmp.Close()
 	}
 
-	size, err := io.Copy(tmp, io.LimitReader(resp.Body, maxCacheBytes+1))
+	bodyReader := newIdleTimeoutReader(resp.Body, c.mediaIdleReadTimeout(), cancel)
+	defer bodyReader.Stop()
+
+	size, err := io.Copy(tmp, io.LimitReader(bodyReader, maxCacheBytes+1))
 	if err != nil {
 		return ref, err
 	}
@@ -741,12 +831,26 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
 func newHTTPClient(cfg config.Config, parsedProxy *url.URL) *http.Client {
+	return newMediaHTTPClientWithPolicy(cfg, parsedProxy, func() bool { return false })
+}
+
+func (c *Cache) newCacheHTTPClient(parsedProxy *url.URL) *http.Client {
+	return newMediaHTTPClientWithPolicy(c.cfg, parsedProxy, c.allowLoopback.Load)
+}
+
+func newMediaHTTPClientWithPolicy(cfg config.Config, parsedProxy *url.URL, allowLoopbackFn func() bool) *http.Client {
+	dialContext := (&net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	if parsedProxy == nil {
+		dialContext = makeSafeDialContext(allowLoopbackFn)
+	}
 	transport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		DialContext:           dialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   128,
@@ -764,42 +868,143 @@ func newHTTPClient(cfg config.Config, parsedProxy *url.URL) *http.Client {
 		transport.Proxy = http.ProxyFromEnvironment
 	}
 	return &http.Client{
-		Timeout:       cfg.UpstreamTimeout,
-		Transport:     transport,
-		CheckRedirect: mediaCheckRedirect,
+		// No whole-body Timeout so slow large media downloads (up to 1 GiB) are
+		// governed by ResponseHeaderTimeout + bounded idle read timeout instead.
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return checkMediaRedirect(req, via, allowLoopbackFn())
+		},
 	}
 }
 
+func (c *Cache) safeDialContext() func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return makeSafeDialContext(c.allowLoopback.Load)
+}
+
+func makeSafeDialContext(allowLoopbackFn func() bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	baseDialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid media dial address %q: %w", addr, err)
+		}
+		allowLoopback := allowLoopbackFn != nil && allowLoopbackFn()
+		if parsedIP, parseErr := netip.ParseAddr(strings.TrimSpace(host)); parseErr == nil {
+			if isBlockedSSRFAddr(parsedIP, allowLoopback) {
+				return nil, fmt.Errorf("media connection to blocked IP %q refused", parsedIP.Unmap().String())
+			}
+			return baseDialer.DialContext(ctx, network, net.JoinHostPort(parsedIP.Unmap().String(), port))
+		}
+		if isBlockedSSRFHost(host, allowLoopback) {
+			return nil, fmt.Errorf("media connection to blocked host %q refused", host)
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("resolve media host %q: %w", host, err)
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("media host %q resolved to no addresses", host)
+		}
+		pinned := make([]netip.Addr, 0, len(ips))
+		for _, ipAddr := range ips {
+			parsed, ok := netip.AddrFromSlice(ipAddr.IP)
+			if !ok {
+				return nil, fmt.Errorf("media host %q resolved to invalid IP %v", host, ipAddr.IP)
+			}
+			parsed = parsed.Unmap()
+			if isBlockedSSRFAddr(parsed, allowLoopback) {
+				return nil, fmt.Errorf("media host %q resolved to blocked IP %s", host, parsed.String())
+			}
+			pinned = append(pinned, parsed)
+		}
+		var lastErr error
+		for _, ip := range pinned {
+			conn, dialErr := baseDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+}
+
+func (c *Cache) mediaCheckRedirect(req *http.Request, via []*http.Request) error {
+	return checkMediaRedirect(req, via, c.allowLoopback.Load())
+}
+
 func mediaCheckRedirect(req *http.Request, via []*http.Request) error {
+	return checkMediaRedirect(req, via, false)
+}
+
+func checkMediaRedirect(req *http.Request, via []*http.Request, allowLoopback bool) error {
 	if len(via) >= 5 {
 		return fmt.Errorf("media download stopped after 5 redirects")
 	}
-	scheme := strings.ToLower(req.URL.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("media redirect to unsupported scheme %q blocked", req.URL.Scheme)
-	}
-	if len(via) > 0 && isPrivateOrLoopbackHost(req.URL.Hostname()) {
-		// Always block link-local/metadata redirects; only allow loopback->loopback for local httptest servers.
-		if ip := net.ParseIP(req.URL.Hostname()); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) {
-			return fmt.Errorf("media redirect to link-local/metadata host %q blocked", req.URL.Hostname())
-		}
-		if !isPrivateOrLoopbackHost(via[0].URL.Hostname()) {
-			return fmt.Errorf("media redirect to private/internal host %q blocked", req.URL.Hostname())
-		}
+	if _, err := validateMediaURL(req.URL.String(), allowLoopback); err != nil {
+		return fmt.Errorf("media redirect blocked: %w", err)
 	}
 	return nil
 }
 
-func isPrivateOrLoopbackHost(host string) bool {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+func validateMediaURL(rawURL string, allowLoopback bool) (*url.URL, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("invalid media URL: %w", err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("unsupported media URL scheme %q", parsed.Scheme)
+	}
+	if parsed.User != nil {
+		return nil, fmt.Errorf("media URL must not include userinfo")
+	}
+	host := parsed.Hostname()
+	if isBlockedSSRFHost(host, allowLoopback) {
+		return nil, fmt.Errorf("media host %q is blocked by SSRF policy", host)
+	}
+	return parsed, nil
+}
+
+func isBlockedSSRFAddr(addr netip.Addr, allowLoopback bool) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() {
 		return true
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
+	if addr.IsLoopback() {
+		return !allowLoopback
 	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+	return addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		cgnatPrefix.Contains(addr)
+}
+
+func isBlockedSSRFHost(host string, allowLoopback bool) bool {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return isBlockedSSRFAddr(addr, allowLoopback)
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return !allowLoopback
+	}
+	if strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return true
+	}
+	return false
+}
+
+func isPrivateOrLoopbackHost(host string) bool {
+	return isBlockedSSRFHost(host, false)
 }
 
 func CleanupLoop(ctx context.Context, dir string, maxAge time.Duration) {

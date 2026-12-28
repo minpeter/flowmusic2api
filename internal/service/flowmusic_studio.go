@@ -322,10 +322,7 @@ func (c *FlowMusicClient) StreamToolCallResult(
 	out.StreamError = streamRes.StreamError
 	out.OperationIDs = uniqueStrings(append(out.OperationIDs, streamRes.OperationIDs...))
 	out.ClipIDs = uniqueStrings(append(out.ClipIDs, streamRes.ClipIDs...))
-	if err == nil && out.StreamError != nil &&
-		out.SongPlanID == "" && out.LyricsID == "" &&
-		len(out.ClipIDs) == 0 && len(out.OperationIDs) == 0 &&
-		len(out.ReturnContent) == 0 {
+	if err == nil && out.StreamError != nil {
 		return out, out.StreamError
 	}
 	return out, err
@@ -447,36 +444,35 @@ func (c *FlowMusicClient) StreamMonoConversation(
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
+	scanner.Split(scanSSELines)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	var currentEvent string
-	for scanner.Scan() {
-		line := scanner.Text()
-		resetIdle()
-		if strings.TrimSpace(line) == "" {
-			currentEvent = ""
-			continue
+	var singleData string
+	var multiData []string
+	var hasData bool
+	var firstLine = true
+	var sawTerminal bool
+	dispatchMono := func(eventName, data string) (done bool, retErr error) {
+		trimmed := strings.TrimSpace(data)
+		if trimmed == "[DONE]" {
+			sawTerminal = true
+			return true, nil
 		}
-		if strings.HasPrefix(line, "event:") {
-			currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-			continue
-		}
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" || data == "[DONE]" {
-			if data == "[DONE]" {
-				break
+		if trimmed == "" || eventName == "heartbeat" {
+			if eventName == "run_ended" || eventName == "complete" || eventName == "final" {
+				sawTerminal = true
+				result.Outcome = firstNonEmpty(result.Outcome, "completed")
+				return true, nil
 			}
-			continue
+			return false, nil
 		}
-		if currentEvent == "heartbeat" {
-			continue
-		}
-		result.RawEvents = append(result.RawEvents, data)
+		result.RawEvents = append(result.RawEvents, trimmed)
 		var parsed any
-		if json.Unmarshal([]byte(data), &parsed) != nil {
-			continue
+		if json.Unmarshal([]byte(trimmed), &parsed) != nil {
+			if eventName == "error" {
+				return true, parseUpstreamStreamError(nil, trimmed)
+			}
+			return false, nil
 		}
 		convTmp := ConversationResult{OperationIDs: result.OperationIDs, ClipIDs: result.ClipIDs}
 		collectIDsFromValue(parsed, &convTmp)
@@ -484,13 +480,13 @@ func (c *FlowMusicClient) StreamMonoConversation(
 		result.ClipIDs = convTmp.ClipIDs
 
 		payloadMap, _ := parsed.(map[string]any)
-		switch currentEvent {
+		switch eventName {
 		case "activity":
 			if msg := firstNonEmpty(findString(payloadMap, "label"), findString(payloadMap, "title"), findString(payloadMap, "message")); msg != "" && onProgress != nil {
 				onProgress("mono_activity", "Mono 状态: "+truncate(msg, 120))
 			}
 		case "part_started", "part_finalized", "part":
-			ev := parseConversationStreamEventFromMap("part", data, payloadMap)
+			ev := parseConversationStreamEventFromMap("part", trimmed, payloadMap)
 			if ev.PartKind == "text" && ev.TextContent != "" {
 				result.AssistantText = ev.TextContent
 			} else if ev.TextDelta != "" && (ev.PartKind == "" || ev.PartKind == "text") {
@@ -508,7 +504,8 @@ func (c *FlowMusicClient) StreamMonoConversation(
 			}
 			if len(result.ClipIDs) > 0 && (status == "succeeded" || status == "complete" || status == "completed") {
 				result.Outcome = "completed"
-				return result, nil
+				sawTerminal = true
+				return true, nil
 			}
 		case "generated_title", "generated-title":
 			if title := findString(payloadMap, "title"); title != "" {
@@ -518,17 +515,81 @@ func (c *FlowMusicClient) StreamMonoConversation(
 				}
 			}
 		case "error":
-			return result, parseUpstreamStreamError(payloadMap, data)
+			return true, parseUpstreamStreamError(payloadMap, trimmed)
 		case "run_ended", "complete", "final":
 			result.Outcome = firstNonEmpty(findString(payloadMap, "outcome"), "completed")
-			return result, nil
+			sawTerminal = true
+			return true, nil
 		}
+		return false, nil
+	}
+	for scanner.Scan() {
+		line := scanner.Text()
+		if firstLine {
+			line = strings.TrimPrefix(line, "\uFEFF")
+			firstLine = false
+		}
+		resetIdle()
+		if line == "" {
+			if hasData {
+				var data string
+				if len(multiData) > 0 {
+					data = strings.Join(multiData, "\n")
+					multiData = multiData[:0]
+				} else {
+					data = singleData
+				}
+				evName := currentEvent
+				currentEvent = ""
+				singleData = ""
+				hasData = false
+				done, derr := dispatchMono(evName, data)
+				if derr != nil {
+					return result, derr
+				}
+				if done {
+					return result, nil
+				}
+			} else {
+				currentEvent = ""
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			val := strings.TrimPrefix(line, "data:")
+			if strings.HasPrefix(val, " ") {
+				val = val[1:]
+			}
+			if !hasData {
+				singleData = val
+				hasData = true
+			} else {
+				if len(multiData) == 0 {
+					multiData = append(multiData, singleData)
+				}
+				multiData = append(multiData, val)
+			}
+			continue
+		}
+	}
+	if scanner.Err() == nil && hasData && len(multiData) == 0 && strings.TrimSpace(singleData) == "[DONE]" {
+		sawTerminal = true
 	}
 	if err := scanner.Err(); err != nil {
 		if idleTimedOut.Load() {
 			return result, fmt.Errorf("mono stream idle timeout after %s", idleTimeout)
 		}
 		return result, err
+	}
+	if !sawTerminal {
+		return result, fmt.Errorf("mono SSE stream ended before terminal event")
 	}
 	return result, nil
 }

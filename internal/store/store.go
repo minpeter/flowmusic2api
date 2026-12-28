@@ -23,8 +23,9 @@ import (
 )
 
 var (
-	ErrNotFound             = errors.New("not found")
-	ErrRefreshTokenConflict = errors.New("refresh token compare-and-swap conflict")
+	ErrNotFound                = errors.New("not found")
+	ErrRefreshTokenConflict    = errors.New("refresh token compare-and-swap conflict")
+	ErrAccountRevisionConflict = errors.New("account revision compare-and-swap conflict")
 )
 
 const postgresCacheTTL = 2 * time.Second
@@ -345,6 +346,7 @@ func compatibilityColumns() []compatibilityColumn {
 		{"accounts", "upscale_enabled", "upscale_enabled BOOLEAN NOT NULL DEFAULT TRUE", "upscale_enabled BOOLEAN NOT NULL DEFAULT TRUE"},
 		{"accounts", "image_concurrency", "image_concurrency INTEGER NOT NULL DEFAULT -1", "image_concurrency INTEGER NOT NULL DEFAULT -1"},
 		{"accounts", "video_concurrency", "video_concurrency INTEGER NOT NULL DEFAULT -1", "video_concurrency INTEGER NOT NULL DEFAULT -1"},
+		{"accounts", "revision", "revision INTEGER NOT NULL DEFAULT 1", "revision BIGINT NOT NULL DEFAULT 1"},
 		{"accounts", "created_at", "created_at TIMESTAMP NULL", "created_at TIMESTAMPTZ NULL"},
 		{"accounts", "updated_at", "updated_at TIMESTAMP NULL", "updated_at TIMESTAMPTZ NULL"},
 		{"request_logs", "request_body", "request_body TEXT NOT NULL DEFAULT ''", "request_body TEXT NOT NULL DEFAULT ''"},

@@ -19,6 +19,7 @@ import (
 	"flowmusic2api/internal/domain"
 	svc "flowmusic2api/internal/service"
 	"flowmusic2api/internal/storage"
+	"flowmusic2api/internal/store"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -736,7 +737,7 @@ func (s *Server) handleGuestConfig(w http.ResponseWriter, r *http.Request) {
 	remaining := 0
 	globalRemaining := 0
 	if enabled && maxDaily > 0 {
-		used, _ := s.db.GetTodayGuestUsage(r.Context(), guestClientKey(r))
+		used, _ := s.db.GetTodayGuestUsage(r.Context(), s.guestClientKey(r))
 		remaining = maxDaily - used
 		if remaining < 0 {
 			remaining = 0
@@ -759,7 +760,36 @@ func (s *Server) handleGuestConfig(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleGuestChatCompletions(w http.ResponseWriter, r *http.Request) {
+type guestStatusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (g *guestStatusRecorder) WriteHeader(code int) {
+	if g.status == 0 {
+		g.status = code
+	}
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *guestStatusRecorder) Write(p []byte) (int, error) {
+	if g.status == 0 {
+		g.status = http.StatusOK
+	}
+	return g.ResponseWriter.Write(p)
+}
+
+func (g *guestStatusRecorder) Flush() {
+	if flusher, ok := g.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (g *guestStatusRecorder) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
+func (s *Server) runGuestGeneration(w http.ResponseWriter, r *http.Request, dispatch func(http.ResponseWriter, *http.Request)) {
 	if !s.cfg.EnableGuest {
 		writeOpenAIError(w, http.StatusForbidden, fmt.Errorf("guest trial is disabled (set FLOWMUSIC_ENABLE_GUEST=true to enable)"))
 		return
@@ -769,42 +799,35 @@ func (s *Server) handleGuestChatCompletions(w http.ResponseWriter, r *http.Reque
 		writeOpenAIError(w, http.StatusForbidden, fmt.Errorf("guest trial is disabled"))
 		return
 	}
-	if s.guestDailyLimitReachedWithCfg(r, cfg) {
-		writeOpenAIError(w, http.StatusTooManyRequests, fmt.Errorf("daily guest trial limit reached"))
-		return
-	}
 	release, ok := s.acquireGuestSlot(r)
 	if !ok {
 		writeOpenAIError(w, http.StatusTooManyRequests, fmt.Errorf("guest trial already has a running generation from this IP"))
 		return
 	}
 	defer release()
-	s.handleChatCompletions(w, r)
-	s.incrementGuestUsage(r)
+
+	clientKey := s.guestClientKey(r)
+	if err := s.db.ReserveGuestUsage(r.Context(), "", clientKey, cfg.MaxDailyGuestUses, cfg.GuestGlobalDailyLimit); err != nil {
+		if errors.Is(err, store.ErrGuestDailyLimitReached) || errors.Is(err, store.ErrGuestGlobalDailyLimitReached) {
+			writeOpenAIError(w, http.StatusTooManyRequests, fmt.Errorf("daily guest trial limit reached"))
+			return
+		}
+		writeOpenAIError(w, http.StatusInternalServerError, err)
+		return
+	}
+	rec := &guestStatusRecorder{ResponseWriter: w}
+	dispatch(rec, r)
+	if rec.status == http.StatusBadRequest {
+		_ = s.db.ReleaseGuestUsage(context.WithoutCancel(r.Context()), "", clientKey)
+	}
+}
+
+func (s *Server) handleGuestChatCompletions(w http.ResponseWriter, r *http.Request) {
+	s.runGuestGeneration(w, r, s.handleChatCompletions)
 }
 
 func (s *Server) handleGuestAudioGenerations(w http.ResponseWriter, r *http.Request) {
-	if !s.cfg.EnableGuest {
-		writeOpenAIError(w, http.StatusForbidden, fmt.Errorf("guest trial is disabled (set FLOWMUSIC_ENABLE_GUEST=true to enable)"))
-		return
-	}
-	cfg, _ := s.db.GetAdminConfigSnapshot(r.Context())
-	if cfg == nil || !cfg.GuestTrialEnabled {
-		writeOpenAIError(w, http.StatusForbidden, fmt.Errorf("guest trial is disabled"))
-		return
-	}
-	if s.guestDailyLimitReachedWithCfg(r, cfg) {
-		writeOpenAIError(w, http.StatusTooManyRequests, fmt.Errorf("daily guest trial limit reached"))
-		return
-	}
-	release, ok := s.acquireGuestSlot(r)
-	if !ok {
-		writeOpenAIError(w, http.StatusTooManyRequests, fmt.Errorf("guest trial already has a running generation from this IP"))
-		return
-	}
-	defer release()
-	s.handleAudioGenerations(w, r)
-	s.incrementGuestUsage(r)
+	s.runGuestGeneration(w, r, s.handleAudioGenerations)
 }
 
 func isLyria4DirectModel(modelID string) bool {
@@ -1540,6 +1563,7 @@ func readAccountRequest(r *http.Request, defaultAutoRefreshEnabled bool, capabil
 		UpscaleEnabled       *bool  `json:"upscale_enabled"`
 		ImageConcurrency     int    `json:"image_concurrency"`
 		VideoConcurrency     int    `json:"video_concurrency"`
+		Revision             int64  `json:"revision"`
 	}
 	data, _ := json.Marshal(raw)
 	if err := json.Unmarshal(data, &req); err != nil {
@@ -1567,6 +1591,7 @@ func readAccountRequest(r *http.Request, defaultAutoRefreshEnabled bool, capabil
 		Cookies: req.GoogleCookies, LoginAccount: req.LoginAccount, LoginPassword: req.LoginPassword, ProxyURL: req.ProxyURL,
 		AutoRefreshEnabled: autoRefreshEnabled, RefreshIntervalMins: req.RefreshIntervalMins,
 		ImageConcurrency: req.ImageConcurrency, VideoConcurrency: req.VideoConcurrency,
+		Revision:       req.Revision,
 		ExplicitFields: explicit,
 		ClearFields:    clearFieldsFromRaw(raw["clear_fields"]),
 	}

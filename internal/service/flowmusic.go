@@ -961,6 +961,7 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 		idleTimer.Reset(idleTimeout)
 	}
 	scanner := bufio.NewScanner(resp.Body)
+	scanner.Split(scanSSELines)
 	bufPtr := sseScannerBufPool.Get().(*[]byte)
 	buf := (*bufPtr)[:0]
 	defer func() {
@@ -971,10 +972,15 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 	}()
 	scanner.Buffer(buf, 8*1024*1024)
 	var currentEvent string
+	var singleData string
+	var multiData []string
+	var hasData bool
+	var firstLine = true
 	var textBuf strings.Builder
 	var finalParts []string
 	var finalPartsLen int
 	var sawToolReturn bool
+	var sawTerminal bool
 	const maxTextReplyBytes = 32 * 1024
 	appendReplyText := func(chunk string) {
 		if chunk == "" || textBuf.Len() >= maxTextReplyBytes {
@@ -1022,32 +1028,24 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 		finalParts = append(finalParts, trimmed)
 		finalPartsLen += len(trimmed)
 	}
-	for scanner.Scan() {
-		line := scanner.Text()
-		resetIdleTimer()
-		if strings.TrimSpace(line) == "" {
-			currentEvent = ""
-			continue
+	dispatchEvent := func(eventName, data string) (stop bool) {
+		trimmed := strings.TrimSpace(data)
+		if trimmed == "[DONE]" {
+			sawTerminal = true
+			return true
 		}
-		if strings.HasPrefix(line, "event:") {
-			currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-			continue
-		}
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "[DONE]" {
-			break
-		}
-		if data == "" {
-			continue
+		if trimmed == "" {
+			if eventName == "final" {
+				sawTerminal = true
+				return true
+			}
+			return false
 		}
 		// Fast-path: streaming text delta frames dominate SSE traffic (100-400 per job)
 		// and carry no clip/operation IDs or tool returns. Skip generic map unmarshaling,
 		// deep tree walks, and RawEvents bloat while preserving the text reply cheaply.
-		if isFastTextDeltaFrame(currentEvent, data) {
-			ev, rawDelta, rawContent, partKind := parseFastTextDeltaRaw(currentEvent, data)
+		if isFastTextDeltaFrame(eventName, trimmed) {
+			ev, rawDelta, rawContent, partKind := parseFastTextDeltaRaw(eventName, trimmed)
 			isUserEcho := partKind == "user-prompt" || strings.Contains(rawDelta, "<ui-hidden>") || strings.Contains(rawContent, "<ui-hidden>")
 			if !isUserEcho {
 				if rawDelta != "" {
@@ -1061,27 +1059,27 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 			if emitTextDeltas && onEvent != nil && !isUserEcho {
 				onEvent(ev)
 			}
-			continue
+			return false
 		}
-		result.RawEvents = append(result.RawEvents, data)
+		result.RawEvents = append(result.RawEvents, trimmed)
 		beforeOps := len(result.OperationIDs)
 		beforeClips := len(result.ClipIDs)
 		var parsed any
-		if json.Unmarshal([]byte(data), &parsed) == nil {
+		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
 			collectIDsFromValue(parsed, &result)
 			if payloadMap, ok := parsed.(map[string]any); ok {
-				if currentEvent == "error" {
-					result.StreamError = parseUpstreamStreamError(payloadMap, data)
+				if eventName == "error" {
+					result.StreamError = parseUpstreamStreamError(payloadMap, trimmed)
 					if onEvent != nil {
 						onEvent(ConversationStreamEvent{
-							Event:       currentEvent,
-							Data:        data,
+							Event:       eventName,
+							Data:        trimmed,
 							TextContent: result.StreamError.Message,
 						})
 					}
-					continue
+					return false
 				}
-				event := parseConversationStreamEventFromMap(currentEvent, data, payloadMap)
+				event := parseConversationStreamEventFromMap(eventName, trimmed, payloadMap)
 				if event.PartKind == "tool-return" {
 					sawToolReturn = true
 				} else if parts, ok := payloadMap["parts"].([]any); ok {
@@ -1112,29 +1110,92 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 					onEvent(event)
 				}
 			} else {
-				if currentEvent == "error" {
-					result.StreamError = parseUpstreamStreamError(nil, data)
+				if eventName == "error" {
+					result.StreamError = parseUpstreamStreamError(nil, trimmed)
 				}
 				if onEvent != nil {
 					onEvent(ConversationStreamEvent{
-						Event:        currentEvent,
-						Data:         data,
+						Event:        eventName,
+						Data:         trimmed,
 						OperationIDs: append([]string(nil), result.OperationIDs[beforeOps:]...),
 						ClipIDs:      append([]string(nil), result.ClipIDs[beforeClips:]...),
 					})
 				}
 			}
 		} else {
-			if currentEvent == "error" {
-				result.StreamError = parseUpstreamStreamError(nil, data)
+			if eventName == "error" {
+				result.StreamError = parseUpstreamStreamError(nil, trimmed)
 			}
 			if onEvent != nil {
-				onEvent(ConversationStreamEvent{Event: currentEvent, Data: data})
+				onEvent(ConversationStreamEvent{Event: eventName, Data: trimmed})
 			}
 		}
-		if currentEvent == "final" {
-			break
+		if eventName == "final" {
+			sawTerminal = true
+			return true
 		}
+		return false
+	}
+	for scanner.Scan() {
+		line := scanner.Text()
+		if firstLine {
+			line = strings.TrimPrefix(line, "\uFEFF")
+			firstLine = false
+		}
+		resetIdleTimer()
+		if line == "" {
+			if hasData {
+				var data string
+				if len(multiData) > 0 {
+					data = strings.Join(multiData, "\n")
+					multiData = multiData[:0]
+				} else {
+					data = singleData
+				}
+				evName := currentEvent
+				currentEvent = ""
+				singleData = ""
+				hasData = false
+				if dispatchEvent(evName, data) {
+					break
+				}
+			} else {
+				if currentEvent == "final" {
+					sawTerminal = true
+					break
+				}
+				currentEvent = ""
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			val := strings.TrimPrefix(line, "data:")
+			if strings.HasPrefix(val, " ") {
+				val = val[1:]
+			}
+			if !hasData {
+				singleData = val
+				hasData = true
+			} else {
+				if len(multiData) == 0 {
+					multiData = append(multiData, singleData)
+				}
+				multiData = append(multiData, val)
+			}
+			continue
+		}
+	}
+	// If the stream ended immediately after a single-line [DONE] sentinel without
+	// a trailing blank line, treat it as cleanly terminated.
+	if scanner.Err() == nil && hasData && len(multiData) == 0 && strings.TrimSpace(singleData) == "[DONE]" {
+		sawTerminal = true
 	}
 	// Prefer finalized assistant part.content (authoritative full message even when
 	// SSE connects slightly after generation begins) over raw streaming deltas.
@@ -1149,10 +1210,42 @@ func (c *FlowMusicClient) streamMessages(ctx context.Context, account domain.Acc
 		}
 		return result, err
 	}
-	if result.StreamError != nil && len(result.ClipIDs) == 0 && len(result.OperationIDs) == 0 && !sawToolReturn {
+	if result.StreamError != nil {
 		return result, result.StreamError
 	}
+	if !sawTerminal && !sawToolReturn {
+		return result, fmt.Errorf("upstream SSE stream ended before terminal event")
+	}
 	return result, nil
+}
+
+// scanSSELines implements WHATWG Server-Sent Events line splitting for CRLF, LF, and bare CR.
+func scanSSELines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	if atEOF && len(data) == 0 {
+		return 0, nil, nil
+	}
+	for i := 0; i < len(data); i++ {
+		if data[i] == '\n' {
+			return i + 1, data[:i], nil
+		}
+		if data[i] == '\r' {
+			if i+1 < len(data) {
+				if data[i+1] == '\n' {
+					return i + 2, data[:i], nil
+				}
+				return i + 1, data[:i], nil
+			}
+			if atEOF {
+				return i + 1, data[:i], nil
+			}
+			// Wait for one more byte to see whether LF follows CR.
+			return 0, nil, nil
+		}
+	}
+	if atEOF {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
 }
 
 func isFastTextDeltaFrame(eventName, data string) bool {

@@ -79,6 +79,8 @@ func main() {
 		WriteTimeout:      0,
 		IdleTimeout:       120 * time.Second,
 	}
+	httpServer.RegisterOnShutdown(server.CloseActiveWebSockets)
+	httpServer.RegisterOnShutdown(cacheService.CloseIdleConnections)
 
 	go func() {
 		<-ctx.Done()

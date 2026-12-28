@@ -269,43 +269,52 @@ func (s *StudioService) withPreferredAccount(ctx context.Context, preferredClipI
 			}
 			return err
 		}
-		err = fn(account, release)
-		release()
-		if err == nil {
-			return nil
-		}
-		if isInsufficientCreditsFailure(err) {
-			s.accounts.MarkAccountOutOfCredits(ctx, account.ID)
-			excluded[account.ID] = struct{}{}
-			lastErr = err
-			continue
-		}
-		if retryAfter, limited := isRateLimitFailure(err); limited {
-			s.accounts.MarkAccountCooldown(account.ID, retryAfter)
-			excluded[account.ID] = struct{}{}
-			lastErr = err
-			continue
-		}
-		if isUnauthorizedFailure(err) {
-			if !refreshedOnce[account.ID] && canRefreshAccount(*account) {
-				refreshedOnce[account.ID] = true
-				refreshed, refreshErr := s.accounts.RefreshAccountForUnauthorized(ctx, account.ID, firstNonEmpty(account.AT, account.FlowBearer))
-				if refreshErr == nil && refreshed != nil && hasCurrentFlowBearer(*refreshed, time.Now().UTC()) {
-					preferredAccountID = account.ID
-					continue
-				}
+		var releaseOnce sync.Once
+		safeRelease := func() { releaseOnce.Do(release) }
+		retry, iterErr := func() (bool, error) {
+			// Always quarantine/refresh failed accounts BEFORE releasing the lease so
+			// concurrent waiters cannot immediately re-lease a 402/429/403 account.
+			defer safeRelease()
+			err := fn(account, safeRelease)
+			if err == nil {
+				return false, nil
 			}
-			excluded[account.ID] = struct{}{}
-			lastErr = err
-			continue
+			if isInsufficientCreditsFailure(err) {
+				s.accounts.MarkAccountOutOfCredits(ctx, account.ID)
+				excluded[account.ID] = struct{}{}
+				lastErr = err
+				return true, nil
+			}
+			if retryAfter, limited := isRateLimitFailure(err); limited {
+				s.accounts.MarkAccountCooldown(account.ID, retryAfter)
+				excluded[account.ID] = struct{}{}
+				lastErr = err
+				return true, nil
+			}
+			if isUnauthorizedFailure(err) {
+				if !refreshedOnce[account.ID] && canRefreshAccount(*account) {
+					refreshedOnce[account.ID] = true
+					refreshed, refreshErr := s.accounts.RefreshAccountForUnauthorized(ctx, account.ID, firstNonEmpty(account.AT, account.FlowBearer))
+					if refreshErr == nil && refreshed != nil && hasCurrentFlowBearer(*refreshed, time.Now().UTC()) {
+						preferredAccountID = account.ID
+						return true, nil
+					}
+				}
+				excluded[account.ID] = struct{}{}
+				lastErr = err
+				return true, nil
+			}
+			if isForbiddenFailure(err) {
+				s.accounts.MarkAccountCooldown(account.ID, 30*time.Second)
+				excluded[account.ID] = struct{}{}
+				lastErr = err
+				return true, nil
+			}
+			return false, err
+		}()
+		if !retry {
+			return iterErr
 		}
-		if isForbiddenFailure(err) {
-			s.accounts.MarkAccountCooldown(account.ID, 30*time.Second)
-			excluded[account.ID] = struct{}{}
-			lastErr = err
-			continue
-		}
-		return err
 	}
 }
 

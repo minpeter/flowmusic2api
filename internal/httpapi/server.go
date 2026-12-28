@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -23,6 +26,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/gorilla/websocket"
 )
 
 type adminContextKey struct{}
@@ -41,6 +45,10 @@ type Server struct {
 	revokedTokens       map[string]int64
 	guestMu             sync.Mutex
 	guestBusy           map[string]int
+	trustedProxyCIDRs   []netip.Prefix
+	publicBaseURLHost   string
+	wsMu                sync.Mutex
+	activeWS            map[*websocket.Conn]struct{}
 	healthOKJSON        []byte
 	healthOKLen         string
 	discoveryOnce       sync.Once
@@ -68,6 +76,9 @@ func New(cfg config.Config, db *store.Store, flow *service.FlowMusicClient, acco
 		adminJWTSecretBytes: []byte(cfg.AdminJWTSecret),
 		revokedTokens:       make(map[string]int64),
 		guestBusy:           make(map[string]int),
+		trustedProxyCIDRs:   parseTrustedProxyCIDRs(cfg.TrustedProxyCIDRs),
+		publicBaseURLHost:   extractURLHost(cfg.PublicBaseURL),
+		activeWS:            make(map[*websocket.Conn]struct{}),
 		healthOKJSON:        healthOKJSON,
 		healthOKLen:         strconv.Itoa(len(healthOKJSON)),
 	}
@@ -400,7 +411,7 @@ func (s *Server) guestDailyLimitReachedWithCfg(r *http.Request, cfg *domain.Admi
 		return false
 	}
 	if cfg.MaxDailyGuestUses > 0 {
-		used, err := s.db.GetTodayGuestUsage(r.Context(), guestClientKey(r))
+		used, err := s.db.GetTodayGuestUsage(r.Context(), s.guestClientKey(r))
 		if err == nil && used >= cfg.MaxDailyGuestUses {
 			return true
 		}
@@ -423,11 +434,11 @@ func (s *Server) guestDailyLimitReached(r *http.Request) bool {
 }
 
 func (s *Server) incrementGuestUsage(r *http.Request) {
-	_ = s.db.IncrementGuestUsage(r.Context(), guestClientKey(r))
+	_ = s.db.IncrementGuestUsage(r.Context(), s.guestClientKey(r))
 }
 
 func (s *Server) acquireGuestSlot(r *http.Request) (func(), bool) {
-	key := guestClientKey(r)
+	key := s.guestClientKey(r)
 	s.guestMu.Lock()
 	defer s.guestMu.Unlock()
 	if s.guestBusy[key] > 0 {
@@ -441,15 +452,123 @@ func (s *Server) acquireGuestSlot(r *http.Request) (func(), bool) {
 	}, true
 }
 
-func guestClientKey(r *http.Request) string {
-	for _, header := range []string{"CF-Connecting-IP", "X-Real-IP"} {
-		if value := strings.TrimSpace(r.Header.Get(header)); value != "" {
-			return value
+func parseTrustedProxyCIDRs(raw string) []netip.Prefix {
+	if strings.TrimSpace(raw) == "" {
+		raw = config.DefaultTrustedProxyCIDRs
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		if prefix, err := netip.ParsePrefix(entry); err == nil {
+			out = append(out, prefix)
+			continue
+		}
+		if addr, err := netip.ParseAddr(entry); err == nil {
+			addr = addr.Unmap()
+			out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
 		}
 	}
-	if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); forwarded != "" {
-		if first := strings.TrimSpace(strings.Split(forwarded, ",")[0]); first != "" {
-			return first
+	return out
+}
+
+func extractURLHost(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return normalizeHostForScheme(u.Host, u.Scheme)
+}
+
+func normalizeHostForScheme(host, scheme string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return ""
+	}
+	h, port, err := net.SplitHostPort(host)
+	if err != nil {
+		return host
+	}
+	if (strings.EqualFold(scheme, "https") && port == "443") || (strings.EqualFold(scheme, "http") && port == "80") {
+		return h
+	}
+	return host
+}
+
+func parseRemoteAddrIP(remoteAddr string) (netip.Addr, bool) {
+	raw := strings.TrimSpace(remoteAddr)
+	if raw == "" {
+		return netip.Addr{}, false
+	}
+	host := raw
+	if h, _, err := net.SplitHostPort(raw); err == nil && h != "" {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if zoneIdx := strings.IndexByte(host, '%'); zoneIdx >= 0 {
+		host = host[:zoneIdx]
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func (s *Server) isTrustedRemoteAddr(remoteAddr string) bool {
+	addr, ok := parseRemoteAddrIP(remoteAddr)
+	if !ok {
+		return false
+	}
+	if addr.IsLoopback() {
+		return true
+	}
+	for _, prefix := range s.trustedProxyCIDRs {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isAllowedOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return false
+	}
+	originHost := normalizeHostForScheme(u.Host, u.Scheme)
+	reqHost := normalizeHostForScheme(r.Host, u.Scheme)
+	if reqHost != "" && strings.EqualFold(originHost, reqHost) {
+		return true
+	}
+	if s.publicBaseURLHost != "" && strings.EqualFold(originHost, s.publicBaseURLHost) {
+		return true
+	}
+	return false
+}
+
+func (s *Server) guestClientKey(r *http.Request) string {
+	if s.isTrustedRemoteAddr(r.RemoteAddr) {
+		for _, header := range []string{"CF-Connecting-IP", "X-Real-IP"} {
+			if value := strings.TrimSpace(r.Header.Get(header)); value != "" {
+				return value
+			}
+		}
+		if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); forwarded != "" {
+			if first := strings.TrimSpace(strings.Split(forwarded, ",")[0]); first != "" {
+				return first
+			}
 		}
 	}
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
@@ -504,6 +623,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.cfg.AdminPWLESS {
+			if !s.isTrustedRemoteAddr(r.RemoteAddr) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden: untrusted admin source address"})
+				return
+			}
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") || !s.isAllowedOrigin(r) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden: cross-origin admin request rejected"})
+				return
+			}
 			ctx := context.WithValue(r.Context(), adminContextKey{}, "pwless-admin")
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
@@ -564,13 +691,28 @@ func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func wantsSecretExport(r *http.Request, requireQuery bool) bool {
+	if strings.TrimSpace(r.Header.Get("X-Confirm-Secret-Export")) != "1" {
+		return false
+	}
+	if requireQuery && !strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_secrets")), "true") {
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleExportTokens(w http.ResponseWriter, r *http.Request) {
 	tokens, err := s.db.ListAccounts(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "tokens": tokens})
+	includeSecrets := wantsSecretExport(r, true)
+	out := make([]domain.Account, 0, len(tokens))
+	for _, token := range tokens {
+		out = append(out, publicAccount(token, includeSecrets))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "tokens": out})
 }
 
 func (s *Server) handleGetToken(w http.ResponseWriter, r *http.Request) {
@@ -584,7 +726,9 @@ func (s *Server) handleGetToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "token": token})
+	includeSecrets := wantsSecretExport(r, false)
+	out := publicAccount(*token, includeSecrets)
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "token": &out})
 }
 
 func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
@@ -639,7 +783,14 @@ func (s *Server) handleUpdateToken(w http.ResponseWriter, r *http.Request) {
 	if !s.cfg.PersistProviderRefreshToken {
 		account.ProviderRefreshToken = ""
 	}
+	if account.Revision == 0 {
+		account.Revision = existing.Revision
+	}
 	if err := s.db.UpdateAccount(r.Context(), id, account); err != nil {
+		if errors.Is(err, store.ErrAccountRevisionConflict) {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}

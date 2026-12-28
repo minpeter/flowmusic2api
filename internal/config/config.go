@@ -13,6 +13,8 @@ import (
 
 const DefaultGoogleOAuthClientID = "1032626174130-533micbc9tgsei76mqhtguq07lpoe4je.apps.googleusercontent.com"
 
+const DefaultTrustedProxyCIDRs = "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+
 type Config struct {
 	AppName                 string
 	PublicBaseURL           string
@@ -80,7 +82,9 @@ type Config struct {
 	GuestGlobalDailyLimit       int
 	StrictProxy                 bool
 	StrictSecurity              bool
+	AllowLoopbackMedia          bool
 	AdminPWLESS                 bool
+	TrustedProxyCIDRs           string
 	EnableVideo                 bool
 	EnableAccountSettingsAPI    bool
 	EnableRealtimeWS            bool
@@ -177,7 +181,9 @@ func Load() Config {
 		GuestGlobalDailyLimit:       getenvInt("FLOWMUSIC_GUEST_GLOBAL_DAILY_LIMIT", 0),
 		StrictProxy:                 getenvBool("FLOWMUSIC_STRICT_PROXY", true),
 		StrictSecurity:              getenvBool("FLOWMUSIC_STRICT_SECURITY", false),
+		AllowLoopbackMedia:          getenvBool("FLOWMUSIC_ALLOW_LOOPBACK_MEDIA", false),
 		AdminPWLESS:                 getenvBool("FLOWMUSIC_ADMIN_PWLESS", false),
+		TrustedProxyCIDRs:           getenv("FLOWMUSIC_TRUSTED_PROXY_CIDRS", DefaultTrustedProxyCIDRs),
 		EnableVideo:                 getenvBool("FLOWMUSIC_ENABLE_VIDEO", false),
 		EnableAccountSettingsAPI:    getenvBool("FLOWMUSIC_ENABLE_ACCOUNT_SETTINGS_API", false),
 		EnableRealtimeWS:            getenvBool("FLOWMUSIC_ENABLE_REALTIME_WS", false),
@@ -206,6 +212,9 @@ func (c Config) ValidateSecurity() error {
 	}
 	if apiKey == "" || apiKey == "fm123456" || strings.EqualFold(apiKey, "change-me") || len(apiKey) < 12 {
 		return fmt.Errorf("FLOWMUSIC_STRICT_SECURITY=true: refuse weak or default FLOWMUSIC_DEFAULT_API_KEY (must be >= 12 chars and not default)")
+	}
+	if c.AllowLoopbackMedia {
+		return fmt.Errorf("FLOWMUSIC_STRICT_SECURITY=true: refuse FLOWMUSIC_ALLOW_LOOPBACK_MEDIA=true")
 	}
 	return nil
 }
