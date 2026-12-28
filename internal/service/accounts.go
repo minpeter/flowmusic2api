@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
@@ -289,9 +290,21 @@ func (s *AccountService) refreshAccountDirectLocked(ctx context.Context, account
 			fields["at_expires"] = nullableTimeArg(updated.ATExpires)
 		}
 		if originalRT != "" {
-			_ = s.db.UpdateAccountFieldsWithRefreshTokenCAS(commitCtx, id, originalRT, fields)
+			if casErr := s.db.UpdateAccountFieldsWithRefreshTokenCAS(commitCtx, id, originalRT, fields); casErr != nil {
+				if errors.Is(casErr, store.ErrRefreshTokenConflict) {
+					log.Printf("account %d refresh error CAS skipped because refresh_token rotated concurrently", id)
+					if latest, reloadErr := s.db.GetAccount(commitCtx, id); reloadErr == nil && latest != nil {
+						s.applyDefaultProxy(commitCtx, latest)
+						return latest, err
+					}
+				} else {
+					log.Printf("account %d failed to persist refresh error fields: %v", id, casErr)
+				}
+			}
 		} else {
-			_ = s.db.UpdateAccountFields(commitCtx, id, fields)
+			if updErr := s.db.UpdateAccountFields(commitCtx, id, fields); updErr != nil {
+				log.Printf("account %d failed to persist refresh error fields: %v", id, updErr)
+			}
 		}
 		return account, err
 	}

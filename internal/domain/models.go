@@ -370,6 +370,7 @@ type Account struct {
 	CapabilityFlagsSet bool            `json:"-"`
 	ImageConcurrency   int             `json:"image_concurrency"`
 	VideoConcurrency   int             `json:"video_concurrency"`
+	Revision           int64           `json:"revision"`
 	ExplicitFields     map[string]bool `json:"-"`
 	ClearFields        map[string]bool `json:"-"`
 }

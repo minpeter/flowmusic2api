@@ -18,7 +18,7 @@ a.refresh_interval_minutes, a.expires_at, a.at_expires, a.last_refresh_at, a.las
 a.last_used_at, a.credits, a.credits_updated_at, a.tokens_remaining, a.subscription_tier, a.use_count,
 a.music_count, a.today_music_count, a.image_count, a.video_count, a.error_count,
 a.today_error_count, a.consecutive_error_count, a.created_at, a.updated_at,
-a.image_enabled, a.video_enabled, a.upscale_enabled, a.image_concurrency, a.video_concurrency`
+a.image_enabled, a.video_enabled, a.upscale_enabled, a.image_concurrency, a.video_concurrency, a.revision`
 
 var allowedAccountUpdateFields = map[string]struct{}{
 	"email": {}, "name": {}, "remark": {}, "is_active": {}, "protocol_mode": {},
@@ -188,26 +188,14 @@ func (s *Store) UpdateAccount(ctx context.Context, id int64, a domain.Account) e
 	if err != nil {
 		return err
 	}
+	if a.Revision > 0 && existing.Revision != a.Revision {
+		return ErrAccountRevisionConflict
+	}
 	email := updateStringValue(firstNonEmpty(a.Email), existing.Email, explicitAccountField(a, "email"))
 	name := updateStringValue(a.Name, existing.Name, explicitAccountField(a, "name"))
 	remark := updateStringValue(a.Remark, existing.Remark, explicitAccountField(a, "remark"))
-	refreshToken := updateStringValue(firstNonEmpty(a.RefreshToken, a.ST), existing.RefreshToken, explicitAccountField(a, "refresh_token"))
-	flowBearer := updateStringValue(firstNonEmpty(a.FlowBearer, a.AT, a.AccessToken), existing.FlowBearer, explicitAccountField(a, "flow_bearer"))
-	accessToken := updateStringValue(firstNonEmpty(a.AccessToken, a.FlowBearer, a.AT), existing.AccessToken, explicitAccountField(a, "flow_bearer"))
-	providerToken := updateStringValue(a.ProviderToken, existing.ProviderToken, explicitAccountField(a, "provider_token"))
-	providerRefreshToken := updateStringValue(a.ProviderRefreshToken, existing.ProviderRefreshToken, explicitAccountField(a, "provider_refresh_token"))
-	cookies := updateStringValue(a.Cookies, existing.Cookies, explicitAccountField(a, "cookies"))
 	loginAccount := updateStringValue(a.LoginAccount, existing.LoginAccount, explicitAccountField(a, "login_account"))
-	loginPassword := updateStringValue(a.LoginPassword, existing.LoginPassword, explicitAccountField(a, "login_password") && (strings.TrimSpace(a.LoginPassword) != "" || clearAccountField(a, "login_password")))
 	proxyURL := updateStringValue(a.ProxyURL, existing.ProxyURL, explicitAccountField(a, "proxy_url"))
-	expiresAt := existing.ExpiresAt
-	if a.ExpiresAt != nil {
-		expiresAt = a.ExpiresAt
-	}
-	atExpires := existing.ATExpires
-	if a.ATExpires != nil {
-		atExpires = a.ATExpires
-	}
 	if a.ProtocolMode == "" && !explicitAccountField(a, "protocol_mode") {
 		a.ProtocolMode = existing.ProtocolMode
 	}
@@ -229,19 +217,99 @@ func (s *Store) UpdateAccount(ctx context.Context, id int64, a domain.Account) e
 	if a.VideoConcurrency == 0 {
 		a.VideoConcurrency = existing.VideoConcurrency
 	}
-	_, err = s.db.ExecContext(ctx, s.bind(`UPDATE accounts SET
-email = ?, name = ?, remark = ?, protocol_mode = ?, refresh_token = ?, access_token = ?,
-provider_token = ?, provider_refresh_token = ?, flow_bearer = ?, cookies = ?, login_account = ?,
-login_password = ?, proxy_url = ?, auto_refresh_enabled = ?, refresh_interval_minutes = ?,
-expires_at = ?, at_expires = ?, image_enabled = ?, video_enabled = ?, upscale_enabled = ?,
-image_concurrency = ?, video_concurrency = ?, updated_at = CURRENT_TIMESTAMP
-WHERE id = ?`), email, name, remark, a.ProtocolMode, refreshToken,
-		accessToken, providerToken, providerRefreshToken, flowBearer, cookies,
-		loginAccount, loginPassword, proxyURL, a.AutoRefreshEnabled, a.RefreshIntervalMins,
-		nullableArg(expiresAt), nullableArg(atExpires), a.ImageEnabled, a.VideoEnabled, a.UpscaleEnabled,
-		defaultInt(a.ImageConcurrency, -1), defaultInt(a.VideoConcurrency, -1), id)
+
+	// Build dynamic SET clauses so credential columns that were NOT explicitly
+	// changed by the caller are left untouched in SQL and cannot clobber
+	// concurrent background token rotations.
+	setParts := []string{
+		"email = ?",
+		"name = ?",
+		"remark = ?",
+		"protocol_mode = ?",
+		"login_account = ?",
+		"proxy_url = ?",
+		"auto_refresh_enabled = ?",
+		"refresh_interval_minutes = ?",
+		"image_enabled = ?",
+		"video_enabled = ?",
+		"upscale_enabled = ?",
+		"image_concurrency = ?",
+		"video_concurrency = ?",
+	}
+	args := []any{
+		email,
+		name,
+		remark,
+		a.ProtocolMode,
+		loginAccount,
+		proxyURL,
+		a.AutoRefreshEnabled,
+		a.RefreshIntervalMins,
+		a.ImageEnabled,
+		a.VideoEnabled,
+		a.UpscaleEnabled,
+		defaultInt(a.ImageConcurrency, -1),
+		defaultInt(a.VideoConcurrency, -1),
+	}
+
+	if nextRT := strings.TrimSpace(firstNonEmpty(a.RefreshToken, a.ST)); (explicitAccountField(a, "refresh_token") || nextRT != "") && nextRT != existing.RefreshToken {
+		setParts = append(setParts, "refresh_token = ?")
+		args = append(args, nextRT)
+	}
+	if nextFB := strings.TrimSpace(firstNonEmpty(a.FlowBearer, a.AT, a.AccessToken)); (explicitAccountField(a, "flow_bearer") || nextFB != "") && nextFB != existing.FlowBearer {
+		nextAT := strings.TrimSpace(firstNonEmpty(a.AccessToken, a.FlowBearer, a.AT))
+		setParts = append(setParts, "flow_bearer = ?", "access_token = ?")
+		args = append(args, nextFB, nextAT)
+	}
+	if nextPT := strings.TrimSpace(a.ProviderToken); (explicitAccountField(a, "provider_token") || nextPT != "") && nextPT != existing.ProviderToken {
+		setParts = append(setParts, "provider_token = ?")
+		args = append(args, nextPT)
+	}
+	if nextPRT := strings.TrimSpace(a.ProviderRefreshToken); (explicitAccountField(a, "provider_refresh_token") || nextPRT != "") && nextPRT != existing.ProviderRefreshToken {
+		setParts = append(setParts, "provider_refresh_token = ?")
+		args = append(args, nextPRT)
+	}
+	if nextCookies := strings.TrimSpace(a.Cookies); (explicitAccountField(a, "cookies") || nextCookies != "") && nextCookies != existing.Cookies {
+		setParts = append(setParts, "cookies = ?")
+		args = append(args, nextCookies)
+	}
+	nextLoginPassword := strings.TrimSpace(a.LoginPassword)
+	if nextLoginPassword != "" || (explicitAccountField(a, "login_password") && clearAccountField(a, "login_password")) {
+		setParts = append(setParts, "login_password = ?")
+		args = append(args, nextLoginPassword)
+	}
+	if a.ExpiresAt != nil {
+		setParts = append(setParts, "expires_at = ?")
+		args = append(args, nullableArg(a.ExpiresAt))
+	}
+	if a.ATExpires != nil {
+		setParts = append(setParts, "at_expires = ?")
+		args = append(args, nullableArg(a.ATExpires))
+	}
+
+	setParts = append(setParts, "revision = revision + 1", "updated_at = CURRENT_TIMESTAMP")
+
+	whereClause := "WHERE id = ?"
+	args = append(args, id)
+	if a.Revision > 0 {
+		whereClause = "WHERE id = ? AND revision = ?"
+		args = append(args, a.Revision)
+	}
+
+	res, err := s.db.ExecContext(ctx, s.bind(`UPDATE accounts SET `+strings.Join(setParts, ", ")+` `+whereClause), args...)
 	s.activeAccCache.Store(nil)
-	return err
+	if err != nil {
+		return err
+	}
+	if a.Revision > 0 {
+		if affected, affErr := res.RowsAffected(); affErr == nil && affected == 0 {
+			if _, getErr := s.GetAccount(ctx, id); getErr != nil {
+				return getErr
+			}
+			return ErrAccountRevisionConflict
+		}
+	}
+	return nil
 }
 
 func explicitAccountField(account domain.Account, field string) bool {
@@ -280,7 +348,7 @@ func (s *Store) UpdateAccountFields(ctx context.Context, id int64, updates map[s
 		parts = append(parts, key+" = ?")
 		args = append(args, updates[key])
 	}
-	parts = append(parts, "updated_at = CURRENT_TIMESTAMP")
+	parts = append(parts, "revision = revision + 1", "updated_at = CURRENT_TIMESTAMP")
 	args = append(args, id)
 	_, err := s.db.ExecContext(ctx, s.bind(`UPDATE accounts SET `+strings.Join(parts, ", ")+` WHERE id = ?`), args...)
 	s.activeAccCache.Store(nil)
@@ -310,7 +378,7 @@ func (s *Store) UpdateAccountFieldsWithRefreshTokenCAS(ctx context.Context, id i
 		parts = append(parts, key+" = ?")
 		args = append(args, updates[key])
 	}
-	parts = append(parts, "updated_at = CURRENT_TIMESTAMP")
+	parts = append(parts, "revision = revision + 1", "updated_at = CURRENT_TIMESTAMP")
 	args = append(args, id, expectedRefreshToken)
 	res, err := s.db.ExecContext(ctx, s.bind(`UPDATE accounts SET `+strings.Join(parts, ", ")+` WHERE id = ? AND refresh_token = ?`), args...)
 	s.activeAccCache.Store(nil)
@@ -430,7 +498,7 @@ func scanAccount(row scanner) (*domain.Account, error) {
 		&lastUsed, &a.Credits, &creditsUpdated, &a.TokensRemaining, &a.SubscriptionTier, &a.UseCount,
 		&a.MusicCount, &a.TodayMusicCount, &a.ImageCount, &a.VideoCount, &a.ErrorCount,
 		&a.TodayErrorCount, &a.ConsecutiveErrorCount, &created, &updated, &a.ImageEnabled,
-		&a.VideoEnabled, &a.UpscaleEnabled, &a.ImageConcurrency, &a.VideoConcurrency); err != nil {
+		&a.VideoEnabled, &a.UpscaleEnabled, &a.ImageConcurrency, &a.VideoConcurrency, &a.Revision); err != nil {
 		return nil, err
 	}
 	a.ExpiresAt = expires.Ptr()
